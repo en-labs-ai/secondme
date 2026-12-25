@@ -44,8 +44,11 @@ class ClientConfig:
                 data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 data = {}
+        from secondme.infrastructure.services import background
+
+        server = (os.environ.get("SECONDME_SERVER") or data.get("server") or "").rstrip("/")
         return cls(
-            server=(os.environ.get("SECONDME_SERVER") or data.get("server") or "").rstrip("/"),
+            server=background.where_now(server) if server else "",
             token=os.environ.get("SECONDME_TOKEN") or data.get("token") or "",
             workspace=os.environ.get("SECONDME_WORKSPACE") or data.get("workspace") or "",
         )
@@ -88,6 +91,12 @@ class ApiClient:
         clone.config, clone._http = self.config, self._http
         clone._headers = {**self._headers, **({"X-Workspace": workspace_id} if workspace_id else {})}
         return clone
+
+    def follow(self) -> None:
+        """SecondMe on this computer was started again, maybe on another port."""
+        from secondme.infrastructure.services import background
+
+        self._http.base_url = background.where_now(self.config.server)
 
     def request(self, method: str, path: str, **kwargs):
         response = self._http.request(method, "/api/v1" + path, headers={**self._headers, **kwargs.pop("headers", {})},

@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import socket
 import sys
 import threading
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 APP_ICON = Path(__file__).parent / "web" / "static" / "brand" / "app.ico"
 
@@ -83,24 +83,21 @@ def _is_secondme(port: int) -> bool:
     return is_running(f"http://127.0.0.1:{port}")
 
 
-def _port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        return sock.connect_ex(("127.0.0.1", port)) != 0
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _start_server(port: int):
+def _make_server(port: int):
     import uvicorn
 
     from secondme.api.app import create_app
+    from secondme.infrastructure.config.settings import settings
+    from secondme.infrastructure.services import background
 
-    config = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_config=None, log_level="warning")
-    server = uvicorn.Server(config)
+    settings.PORT = port  # everything that names this server's address reads it from here
+    server = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_config=None, log_level="warning"))
+    background.write_app(port)
+    return server
+
+
+def _start_server(port: int):
+    server = _make_server(port)
     thread = threading.Thread(target=server.run, name="secondme-server", daemon=True)
     thread.start()
     deadline = time.time() + 30
@@ -115,25 +112,19 @@ def _start_server(port: int):
 
 def _run_background(port: int, with_tray: bool = True) -> int:
     """Foreground uvicorn with no UI: the process IS the background service."""
-    import uvicorn
-
-    from secondme.api.app import create_app
     from secondme.infrastructure.services import background
 
     lock = background.acquire_instance_lock()
     if lock is None or _is_secondme(port):
         return 0  # another background server is starting or running: single instance
-    if not _port_free(port):
-        print(f"Port {port} is used by another program — set PORT or free it.", file=sys.stderr)
-        return 1
-    server = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_config=None,
-                                           log_level="warning"))
+    if not background.port_free(port):
+        port = background.find_port(port)
+    server = _make_server(port)
 
     def stop() -> None:
         server.should_exit = True
 
     background.STOP_SERVER = stop
-    background.RUNNING_PORT = port
     background.write_pid()
     try:
         from secondme import tray
@@ -154,13 +145,12 @@ def _attach_or_start(port: int):
     if _is_secondme(port):
         background.restart_if_outdated(url)  # an update arrived: don't keep serving old code
         return port, None, None
-    if _port_free(port):
-        try:
-            if background.ensure_running(url, wait=30):
-                return port, None, None
-        except OSError as exc:
-            print(f"Could not start the background server ({exc}); running inside the window.", file=sys.stderr)
-    port = port if _port_free(port) else _free_port()
+    try:
+        if background.ensure_running(url, wait=30):
+            return urlparse(background.where_now(url)).port, None, None
+    except OSError as exc:
+        print(f"Could not start the background server ({exc}); running inside the window.", file=sys.stderr)
+    port = background.find_port(port)
     server, thread = _start_server(port)
     return port, server, thread
 
@@ -168,22 +158,25 @@ def _attach_or_start(port: int):
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     from secondme.infrastructure.config.settings import settings
+    from secondme.infrastructure.services import background
 
     parser = argparse.ArgumentParser(prog="secondme", description="SecondMe — your personal AI second brain")
     parser.add_argument("--browser", action="store_true", help="open in the default browser instead of a native window")
     parser.add_argument("--headless", action="store_true", help="run the server in this console (Ctrl+C to stop)")
     parser.add_argument("--background", action="store_true", help="background server only: no window, no console")
     parser.add_argument("--no-tray", action="store_true", help="with --background: no system-tray icon")
-    parser.add_argument("--port", type=int, default=settings.PORT)
+    parser.add_argument("--port", type=int, help=f"default: the port it had last, else {settings.PORT} or the next free one")
     args = parser.parse_args(argv)
+    wanted = args.port or settings.PORT
+    port = background.find_port(wanted, fixed=bool(args.port) or "PORT" in settings.model_fields_set)
+    if port != wanted and not args.background and (args.port or not background.app_url()):
+        print(f"Port {wanted} is not available: SecondMe is on port {port}.", file=sys.stderr)
 
     if args.background:
-        return _run_background(args.port, with_tray=not args.no_tray)
+        return _run_background(port, with_tray=not args.no_tray)
     server = thread = None
-    port = args.port
     if args.headless:
         if not _is_secondme(port):
-            port = port if _port_free(port) else _free_port()
             server, thread = _start_server(port)
     else:
         port, server, thread = _attach_or_start(port)
@@ -200,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
             window.events.shown += lambda: _windows_window_icon("SecondMe")
             # Keep the window's browser cache with the rest of SecondMe's data. icon: Linux (GTK / Qt).
             webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(APP_ICON))
+        except ImportError:
+            print('The desktop window needs pywebview: pip install -e ".[desktop]" in the SecondMe folder. '
+                  "Opening the browser instead.", file=sys.stderr)
+            use_browser = True
         except Exception as exc:  # no native webview backend on this system
             print(f"Native window unavailable ({exc}); opening the browser instead.", file=sys.stderr)
             use_browser = True

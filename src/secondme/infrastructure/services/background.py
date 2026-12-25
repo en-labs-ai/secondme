@@ -4,6 +4,8 @@
 * Start at login: Windows Run key (HKCU, no admin), macOS LaunchAgent, Linux XDG autostart entry.
 * `ensure_running()`: MCP server / hooks start the background server themselves when it is down,
   so Claude Code, VS Code and other assistants work even if you never opened the app.
+* `app.json` in the data folder says where the server is and how to start it. When another program
+  uses its port, SecondMe takes the next free one and stays there; clients follow with `where_now()`.
 
 Only loopback servers are started this way; a remote (team) server is never touched.
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -24,7 +27,6 @@ MAC_LABEL = "com.secondme.server"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 # Set by `secondme --background`: stops this process's server (used by Settings > Stop).
 STOP_SERVER = None
-RUNNING_PORT: int | None = None  # the port `secondme --background` listens on
 
 
 # ---------------------------------------------------------------- process
@@ -37,6 +39,61 @@ def home_dir() -> Path:
 
 def pid_file() -> Path:
     return home_dir() / "server.pid"
+
+
+def app_file() -> Path:
+    return home_dir() / "app.json"
+
+
+def app_url() -> str:
+    """Where SecondMe runs on this computer, or ran last ("" = it never did)."""
+    try:
+        return str(json.loads(app_file().read_text(encoding="utf-8")).get("url") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def write_app(port: int) -> None:
+    """For the VS Code extension and other clients: the address, and the command that starts the server."""
+    app_file().write_text(json.dumps({"url": f"http://127.0.0.1:{port}", "command": launch_command()}, indent=2), encoding="utf-8")
+
+
+def port_free(port: int) -> bool:
+    """Tried by taking it: asking the port takes 2 s on Windows and doesn't see the ones Windows keeps for itself."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a server that just ended doesn't count
+        try:
+            sock.bind(("0.0.0.0", port))  # noqa: S104 - never listens; also sees programs on all addresses
+        except OSError:
+            return False
+        return True
+
+
+def find_port(wanted: int, fixed: bool = False) -> int:
+    """The port of the running SecondMe, or one it can start on: where it ran last (Claude Code and others know that
+    address), then *wanted*, then the next free one. fixed: the person chose *wanted*, so it comes first."""
+    last = urlparse(app_url()).port
+    known = [port for port in dict.fromkeys([wanted, last] if fixed else [last, wanted]) if port]
+    for port in dict.fromkeys([last, wanted]):
+        if port and not port_free(port) and is_running(f"http://127.0.0.1:{port}"):
+            return port
+    for port in [*known, *range(wanted + 1, min(wanted + 50, 65536))]:
+        if port_free(port):
+            return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def where_now(server_url: str) -> str:
+    """*server_url*, or where SecondMe on this computer moved to because another program has its port."""
+    app = app_url()
+    if not app or not is_local(server_url) or app == server_url.rstrip("/"):
+        return server_url
+    return app if not is_running(server_url) and is_running(app) else server_url
 
 
 def is_running(server_url: str, timeout: float = 1.0) -> bool:
@@ -88,15 +145,16 @@ def _detached(command: list[str]) -> None:
 
 
 def ensure_running(server_url: str, wait: float = 25.0) -> bool:
-    """True when the server answers; starts a local one if needed (never a remote one)."""
-    if is_running(server_url):
+    """True when the server answers (a local one maybe somewhere else: see where_now); starts a local one if needed,
+    never a remote one."""
+    if is_running(where_now(server_url)):
         return True
     if not is_local(server_url):
         return False
     spawn(urlparse(server_url).port)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        if is_running(server_url):
+        if is_running(where_now(server_url)):
             return True
         time.sleep(0.3)
     return False
@@ -255,7 +313,7 @@ class BackgroundService:
         self.available = not is_server
 
     def status(self) -> dict:
-        return {"pid": os.getpid(), "background": STOP_SERVER is not None, "port": RUNNING_PORT or self.port,
+        return {"pid": os.getpid(), "background": STOP_SERVER is not None, "port": self.port,
                 "autostart": autostart_enabled(), "command": " ".join(launch_command())}
 
     def set_autostart(self, enabled: bool) -> dict:
