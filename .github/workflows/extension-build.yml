@@ -38,8 +38,11 @@ jobs:
           path: secondme-code.vsix
       - name: Publish the release
         if: github.ref_type == 'tag'
+        # Uses the release if you already created it on GitHub, else creates it. Then adds the file.
         # --latest=false: "Latest" on the Releases page stays with the desktop app.
-        run: gh release create "$TAG" secondme-code.vsix --title "SecondMe Code ${TAG#extension-v}" --notes "Install it in VS Code with Extensions > ... > Install from VSIX." --latest=false
+        run: |
+          gh release view "$TAG" || gh release create "$TAG" --title "SecondMe Code ${TAG#extension-v}" --notes "Install it in VS Code with Extensions > ... > Install from VSIX." --latest=false
+          gh release upload "$TAG" secondme-code.vsix --clobber
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

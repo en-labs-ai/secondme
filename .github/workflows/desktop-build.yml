@@ -83,7 +83,10 @@ jobs:
         with:
           merge-multiple: true
       - name: Publish the release
-        run: gh release create "$VERSION" SecondMe-Setup.exe secondme.deb --title "SecondMe $VERSION" --generate-notes
+        # Uses the release if you already created it on GitHub, else creates it. Then adds the files.
+        run: |
+          gh release view "$VERSION" || gh release create "$VERSION" --title "SecondMe $VERSION" --generate-notes
+          gh release upload "$VERSION" SecondMe-Setup.exe secondme.deb --clobber
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
