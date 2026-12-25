@@ -151,8 +151,8 @@ class CodeAssistant:
         finally:
             self._inbox.pop(key, None)
 
-        self._conversations[key] = result.messages
-        self._save(conversation_id, project, result.messages)
+        self._conversations[key] = _closed(result.messages)  # an answer cut at the token limit can end in a tool call
+        self._save(conversation_id, project, self._conversations[key])
         tools_used = [e.name for e in executions]
         await self._activity.record("code_chat", message, project=project, mode=mode, tools=tools_used,
                                     answer=truncate(result.output, 1000))
@@ -337,16 +337,14 @@ def _shortened(message: Message) -> Message:
     """A tool result cut to its start (the first line says what happened, e.g. "exit 0"); others stay as they are."""
     if not message.tool_call_id or len(message.content or "") <= SHORT_RESULT + len(SHORTENED):
         return message
-    return message_from_wire({**message_to_wire(message), "content": message.content[:SHORT_RESULT] + SHORTENED})
+    return Message.tool(message.tool_call_id, message.content[:SHORT_RESULT] + SHORTENED, message.is_error)
 
 
 def _closed(messages: list[Message]) -> list[Message]:
     """A cut-off conversation that can go on: models refuse one with a tool call that has no result."""
     answered = {m.tool_call_id for m in messages if m.tool_call_id}
-    closed = list(messages) + [
-        message_from_wire({"role": "tool", "content": CUT_OFF_RESULT, "tool_call_id": call.id, "is_error": True})
-        for m in messages for call in m.tool_calls if call.id not in answered
-    ]
+    closed = list(messages) + [Message.tool(call.id, CUT_OFF_RESULT, is_error=True)
+                               for m in messages for call in m.tool_calls if call.id not in answered]
     if closed[-1].role != "assistant":  # some models want user and assistant to take turns
         closed.append(Message.assistant(CUT_OFF_ANSWER))
     return closed

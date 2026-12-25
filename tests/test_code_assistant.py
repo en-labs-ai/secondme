@@ -689,3 +689,17 @@ def test_the_projects_rules_reach_the_model(client, monkeypatch):
     client.post(f"{API}/code/chat", json={"message": "hi"})
     assert "rules for assistants" not in model.calls[-1]["system"]
     assert client.post(f"{API}/code/chat", json={"message": "hi", "rules": "x" * 20001}).status_code == 422
+
+
+def test_a_chat_goes_on_after_an_answer_cut_at_the_token_limit():
+    """The agent doesn't run the tool calls of a cut answer; without a result the model would refuse every next message."""
+    from corewishlib.ai import Message
+    from corewishlib.ai.types import MAX_TOKENS, ChatResponse
+
+    call = ToolCall(id="1", name="write_file", arguments={"path": "big.py"})
+    model = ScriptedChatModel([ChatResponse(Message.assistant("Writing", tool_calls=[call]), MAX_TOKENS), "Continuing."])
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), EditorBridge())
+    first = chat(assistant, message="write a big file")
+    chat(assistant, message="go on", conversation_id=first["conversation_id"])
+    assert [m.role for m in model.calls[1]] == ["user", "assistant", "tool", "assistant", "user"]
+    assert model.calls[1][2].tool_call_id == "1" and model.calls[1][2].is_error
