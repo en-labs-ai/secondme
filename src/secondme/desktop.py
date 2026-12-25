@@ -28,6 +28,9 @@ from urllib.parse import urlparse
 
 BRAND = Path(__file__).parent / "web" / "static" / "brand"
 APP_ICON = BRAND / "app.ico"  # Windows
+# The window's icon. Windows only takes an .ico (it crashes on a PNG). GTK can't read our .ico and skips icons of
+# 512 x 512 or more, so Linux gets a small PNG.
+WINDOW_ICON = APP_ICON if sys.platform == "win32" else BRAND / "apple-touch-icon.png"
 
 
 def _windows_app_id() -> None:
@@ -192,9 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             # text_select: pywebview disables text selection by default — users must be able to copy answers
             window = webview.create_window("SecondMe", url, width=1320, height=860, min_size=(820, 560), text_select=True)
             window.events.shown += lambda: _windows_window_icon("SecondMe")
-            # Keep the window's browser cache with the rest of SecondMe's data. icon: Linux only; GTK can't read our .ico
-            # and skips icons of 512 x 512 or more.
-            webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(BRAND / "apple-touch-icon.png"))
+            # Keep the window's browser cache with the rest of SecondMe's data.
+            webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(WINDOW_ICON))
         except Exception as exc:  # no native webview backend on this system
             print(f"Native window unavailable ({exc}); opening the browser instead.", file=sys.stderr)
             use_browser = True
