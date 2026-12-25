@@ -16,6 +16,7 @@ from corewishlib.ai import Message
 EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 _effort: ContextVar[str] = ContextVar("secondme_effort", default="")
+_provider: ContextVar[str] = ContextVar("secondme_provider", default="")
 
 
 def effort() -> str:
@@ -34,6 +35,25 @@ class reasoning:  # noqa: N801 - used as a context manager: `with model_options.
 
     def __exit__(self, *exc):
         _effort.reset(self._token)
+        return False
+
+
+def provider() -> str | None:
+    """The configured model (provider id) picked for this request; None = the default one."""
+    return _provider.get() or None
+
+
+class using_model:  # noqa: N801 - used as a context manager: `with model_options.using_model(provider_id): ...`
+    def __init__(self, provider_id: str):
+        self._id = provider_id
+        self._token = None
+
+    def __enter__(self):
+        self._token = _provider.set(self._id)
+        return self
+
+    def __exit__(self, *exc):
+        _provider.reset(self._token)
         return False
 
 

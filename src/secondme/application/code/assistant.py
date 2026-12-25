@@ -22,7 +22,16 @@ from corewishlib.exceptions import ConflictException, NotFoundException
 from secondme.application.activity.log import ActivityLog
 from secondme.application.brain.runtime import BrainRuntime
 from secondme.application.brain.subagents import subagent_tool
-from secondme.application.code.editor import CHANGING_TOOLS, EditorBridge, editor_tools, image_tool
+from secondme.application.code.editor import (
+    CHANGING_TOOLS,
+    Edit,
+    EditorBridge,
+    Todo,
+    editor_tools,
+    image_tool,
+    items_of,
+    talking_tools,
+)
 from secondme.application.common import model_options, progress
 from secondme.application.common.interfaces import ICodeChatStore, IImageGenerator, IModelProvider
 from secondme.application.common.llm_wire import message_from_wire, message_to_wire
@@ -55,9 +64,14 @@ CODE_PROMPT = """You are SecondMe Code, a coding assistant working inside the us
 How to work:
 - Look before you change: list_files, search and read_file. Never guess what a file contains.
 - "@path" in a message names a file of the project: read it first.
-- Change code with edit_file (old_text copied exactly from read_file, unique in the file) or write_file for new files;
-  delete_file / rename_file to remove or move files. The user may approve every change and can reject it: then ask
-  what they want instead, don't repeat it.
+- search takes plain text or a regular expression (regex=true). To look at several files or search for several things,
+  call the tools together in one step.
+- Before you use tools, say in one short sentence what you are going to do; the user reads along.
+- Work with three or more steps: write a to-do list with update_todos first and keep it up to date.
+- ask_user when a decision only the user can make changes what you do; otherwise choose a sensible way and say so.
+- Change code with edit_file (old_text copied exactly from read_file, without line numbers), multi_edit for several
+  places in one file, or write_file for new files; delete_file / rename_file to remove or move files.
+  The user may approve every change and can reject it: then ask what they want instead, don't repeat it.
 - Big or broad tasks: run_subagents explores several parts of the code or researches several topics on the web in
   parallel (they only look); then you decide and make the changes yourself.
 - After changing code, check it: get_diagnostics, and run_command for the tests or build when the project has them.
@@ -75,12 +89,14 @@ How to work:
 Be concise."""
 
 PLAN_RULES = """PLAN MODE: the user wants a plan before anything changes. You can only look: list_files, search,
-read_file, get_diagnostics, web_search, run_subagents. Explore what the task needs, then reply with a concrete step-by-step plan:
-which files change and how, new files, and how to verify it (tests / commands). End by asking whether to go ahead."""
+read_file, get_diagnostics, web_search, run_subagents, and ask_user when the plan depends on their choice.
+Explore what the task needs, then reply with a concrete step-by-step plan: which files change and how, new files, and
+how to verify it (tests / commands). End by asking whether to go ahead."""
 
 COMPACT_PROMPT = """Summarize this coding session so the work can continue without it. Include: the user's goals and
-requests, decisions and conventions, the files read or changed and what changed in them, commands run and their
-results, open problems and next steps. Keep exact file paths, names and error messages. Be complete but concise.
+requests, decisions and conventions, the to-do list with the state of each step, the files read or changed and what
+changed in them, commands run and their results, open problems and next steps. Keep exact file paths, names and error
+messages. Be complete but concise.
 
 SESSION:
 """
@@ -103,7 +119,14 @@ class CodeAssistant:
         self._inbox: dict[str, list[str]] = {}  # running chats -> messages the user sent meanwhile
 
     async def chat(self, message: str, conversation_id: str | None = None, project: str = "", context: str = "",
-                   mode: str = "ask", effort: str = "", images: list[dict] | None = None, rules: str = "") -> dict:
+                   mode: str = "ask", effort: str = "", images: list[dict] | None = None, rules: str = "",
+                   model: str = "") -> dict:
+        """model: the id of a configured model; "" (or one that is gone) = the default model."""
+        with model_options.using_model(model if model and self._models.provider_config(model) else ""):
+            return await self._chat(message, conversation_id, project, context, mode, effort, images, rules)
+
+    async def _chat(self, message: str, conversation_id: str | None, project: str, context: str,
+                    mode: str, effort: str, images: list[dict] | None, rules: str) -> dict:
         conversation_id = conversation_id or str(uuid4())
         key = _key(conversation_id)
         history = self._history(key, conversation_id)
@@ -120,7 +143,7 @@ class CodeAssistant:
             parts.append(f"The project's rules for assistants. Follow them, unless the user asks for something else:\n{rules}")
         if context:
             parts.append(f"The editor right now (open file, selection, errors):\n{context}")
-        tools = editor_tools(self._bridge) + self._runtime.build_tools(BRAIN_TOOLS, orchestration=False)
+        tools = editor_tools(self._bridge) + talking_tools(self._bridge) + self._runtime.build_tools(BRAIN_TOOLS, orchestration=False)
         tools.append(subagent_tool(self._models, self._subagent_tools))
         if self._images is not None and self._images.available():
             tools.append(image_tool(self._bridge, self._images))
@@ -128,7 +151,7 @@ class CodeAssistant:
             parts.append(PLAN_RULES)
             tools = [t for t in tools if t.name not in CHANGING_TOOLS and t.name != "remember"]
 
-        model = _WithInbox(self._models.get_model(None), lambda: self._take(key), self._fit, message)
+        model = _WithInbox(self._model(), lambda: self._take(key), self._fit, message)
         agent = Agent(model=model, tools=tools, system_prompt="\n\n".join(parts),
                       max_iterations=max(self._models.max_iterations, self._max_steps), name="code")
         user = model_options.attach_images(Message.user(message), images or [])
@@ -170,8 +193,7 @@ class CodeAssistant:
         dropped, so the conversation stays valid and "continue" picks up from here."""
         result.messages.append(Message.user(STEP_LIMIT_PROMPT))
         try:
-            response = await self._models.get_model(None).complete(result.messages, agent.tools.list(),
-                                                                   agent.system_prompt)
+            response = await self._model().complete(result.messages, agent.tools.list(), agent.system_prompt)
             text = (response.message.content or "").strip()
         except Exception:
             logger.exception("Progress report failed")
@@ -186,6 +208,13 @@ class CodeAssistant:
             raise ConflictException("SecondMe isn't working on this chat right now: send it as a new message")
         self._inbox[key].append(message)
         return {"conversation_id": conversation_id, "queued": len(self._inbox[key])}
+
+    def models(self) -> list[dict]:
+        """The models a chat can use: [{id, name, model, default}]."""
+        return [{k: p[k] for k in ("id", "name", "model", "default")} for p in self._models.describe()["providers"] if p["online"]]
+
+    def _model(self):
+        return self._models.get_model(model_options.provider())
 
     def _take(self, key: str) -> list[str]:
         waiting, self._inbox[key] = self._inbox.get(key, []), []
@@ -288,7 +317,7 @@ class CodeAssistant:
         progress.emit("compact", "Compacting the conversation to save context")
         try:
             with progress.streaming(False):  # the summary is not part of the answer
-                response = await self._models.get_model(None).complete(
+                response = await self._model().complete(
                     [Message.user(COMPACT_PROMPT + transcript(history))], system="You summarize coding sessions.")
             return (response.message.content or "").strip()
         except Exception:
@@ -400,6 +429,8 @@ def history_items(messages: list[Message]) -> list[dict]:
             count = len(model_options.images_of(m)) or (m.provider_data or {}).get("image_count", 0)
             items.append({"type": "user", "text": text + (f"\n[{count} image(s)]" if count else "")})
         elif m.role == "assistant":
+            if m.tool_calls and m.content.strip():  # what it said before it used the tools
+                items.append({"type": "text", "text": m.content})
             for call in m.tool_calls:
                 items.append(_tool_item(call.name, call.arguments or {}, results.get(call.id)))
             if not m.tool_calls and m.content and not (items and items[-1]["type"] == "notice"):
@@ -415,6 +446,15 @@ def _tool_item(name: str, args: dict, result: Message | None) -> dict:
         lines = [["-", line] for line in old] + [["+", line] for line in new]
         return {"type": "diff", "path": args.get("path", ""), "isNew": False,
                 "stat": f"+{len(new)} −{len(old)} lines", "lines": _cap(lines)}
+    if name == "multi_edit" and not failed:
+        edits = [(e["old_text"].splitlines(), e["new_text"].splitlines()) for e in items_of(Edit, args.get("edits"))]
+        lines = [line for old, new in edits for line in [["-", x] for x in old] + [["+", x] for x in new]]
+        return {"type": "diff", "path": args.get("path", ""), "isNew": False, "lines": _cap(lines),
+                "stat": f"+{sum(len(new) for _, new in edits)} −{sum(len(old) for old, _ in edits)} lines"}
+    if name == "update_todos" and not failed:
+        return {"type": "todos", "todos": items_of(Todo, args.get("todos"))}
+    if name == "ask_user" and not failed:
+        return {"type": "answered", "question": args.get("question", ""), "answer": truncate(output, 1000)}
     if name == "write_file" and not failed:
         new = str(args.get("content", "")).splitlines()
         return {"type": "diff", "path": args.get("path", ""), "isNew": True, "kind": "Wrote",

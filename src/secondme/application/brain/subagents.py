@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 from corewishlib.ai import Agent, Tool, ToolError, tool
 
-from secondme.application.common import progress
+from secondme.application.common import model_options, progress
 from secondme.application.common.interfaces import IModelProvider
 from secondme.application.common.text import truncate
 
@@ -44,7 +44,7 @@ def subagent_tool(models: IModelProvider, tools_for: Callable[[], list[Tool]]) -
         async def one(index: int, task: str) -> str:
             name = f"Sub-agent {index}"
             progress.emit("tool_start", truncate(task, 160), tool=name)
-            agent = Agent(model=models.get_model(None), tools=tools_for(), system_prompt=SUBAGENT_PROMPT,
+            agent = Agent(model=models.get_model(model_options.provider()), tools=tools_for(), system_prompt=SUBAGENT_PROMPT,
                           max_iterations=max(models.max_iterations, SUBAGENT_STEPS), name=name)
             try:
                 with progress.streaming(False):  # only the main answer is written live

@@ -18,6 +18,7 @@ class CodeChatDTO(BaseModel):
     rules: str = Field(default="", max_length=20000)  # the project's AGENTS.md / CLAUDE.md, sent by the editor
     mode: Literal["ask", "acceptEdits", "auto", "plan"] = "ask"  # plan: look only, then propose a plan
     effort: Literal["", "off", "low", "medium", "high", "xhigh", "max"] = ""  # how hard the model thinks; "" = its default
+    model: str = Field(default="", max_length=100)  # id of a configured model (GET /code/models); "" = the default one
     images: list[ImageDTO] = Field(default_factory=list, max_length=5)  # screenshots pasted into the chat
 
 

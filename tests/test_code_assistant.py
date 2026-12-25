@@ -22,9 +22,14 @@ class FakeModels:
 
     def __init__(self, model):
         self.model = model
+        self.asked = []  # the provider ids
 
     def get_model(self, provider_id=None):
+        self.asked.append(provider_id)
         return self.model
+
+    def provider_config(self, provider_id):
+        return {"id": provider_id} if provider_id == "qwen" else None
 
 
 class FakeRuntime:
@@ -71,7 +76,7 @@ def test_editor_runs_the_tools_and_a_rejected_edit_reaches_the_model():
     result, calls = run_with_editor(assistant, bridge, "say hello instead", answers)
 
     assert [name for name, _ in calls] == ["read_file", "edit_file"]
-    assert calls[1][1] == {"path": "app.py", "old_text": "hi", "new_text": "hello"}
+    assert calls[1][1] == {"path": "app.py", "old_text": "hi", "new_text": "hello", "replace_all": False}
     assert "print('hi')" in model.calls[1][-1].content  # the file content came from the editor
     assert "rejected" in model.calls[2][-1].content  # the model was told the person said no
     assert result["tools_used"] == ["read_file", "edit_file"] and result["conversation_id"]
@@ -703,3 +708,79 @@ def test_a_chat_goes_on_after_an_answer_cut_at_the_token_limit():
     chat(assistant, message="go on", conversation_id=first["conversation_id"])
     assert [m.role for m in model.calls[1]] == ["user", "assistant", "tool", "assistant", "user"]
     assert model.calls[1][2].tool_call_id == "1" and model.calls[1][2].is_error
+
+
+def test_todos_questions_and_multi_edit_reach_the_editor_and_the_history(tmp_path):
+    from secondme.infrastructure.services.code_chat_store import FileCodeChatStore
+
+    edits = [{"old_text": "a", "new_text": "b"}, {"old_text": "c", "new_text": "d\ne", "replace_all": True}]
+    model = ScriptedChatModel([
+        ToolCall(id="1", name="update_todos",
+                 arguments={"todos": [{"content": "Ask", "status": "in_progress"}, {"content": "Edit"}]}),
+        ToolCall(id="2", name="ask_user",
+                 arguments={"question": "Which?", "options": ["Fast", {"label": "Safe", "description": "slower"}]}),
+        ToolCall(id="3", name="multi_edit", arguments={"path": "a.py", "edits": json.dumps(edits)}),  # some models send lists as text
+        ToolCall(id="4", name="multi_edit", arguments={"path": "a.py", "edits": [{"old": "x"}]}),
+        "Done.",
+    ])
+    bridge, events = EditorBridge(), []
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), bridge, chats=FileCodeChatStore(tmp_path))
+
+    def sink(event):
+        events.append(event)
+        if event["kind"] == "editor_tool":
+            answer = "The user picked: Safe" if event["tool"] == "ask_user" else "edited a.py"
+            asyncio.get_running_loop().call_soon(bridge.answer, event["id"], answer, False)
+
+    async def go():
+        token = progress.set_sink(sink)
+        try:
+            return await assistant.chat("change it", "c1")
+        finally:
+            progress.reset_sink(token)
+
+    with use_scope(OWNER):
+        asyncio.run(go())
+        items = assistant.open_chat("c1")["items"]
+
+    todos = [{"content": "Ask", "status": "in_progress"}, {"content": "Edit", "status": "pending"}]
+    assert [e["todos"] for e in events if e["kind"] == "todos"] == [todos]
+    calls = [(e["tool"], e["arguments"]) for e in events if e["kind"] == "editor_tool"]
+    assert calls[0] == ("ask_user", {"question": "Which?", "multiple": False, "options": [
+        {"label": "Fast", "description": ""}, {"label": "Safe", "description": "slower"}]})
+    assert calls[1] == ("multi_edit", {"path": "a.py", "edits": [{**edits[0], "replace_all": False}, edits[1]]})
+    assert len(calls) == 2 and "old_text" in model.calls[4][-1].content  # the wrong one never reached the editor
+    assert [i["type"] for i in items] == ["user", "todos", "answered", "diff", "step", "answer"]
+    assert items[1]["todos"] == todos and items[2]["answer"] == "The user picked: Safe"
+    assert items[3]["lines"] == [["-", "a"], ["+", "b"], ["-", "c"], ["+", "d"], ["+", "e"]]
+
+
+def test_plan_mode_can_ask_but_sub_agents_cannot():
+    model = RecordingModel()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), EditorBridge())
+    chat(assistant, message="plan it", mode="plan")
+    assert "ask_user" in model.calls[0]["tools"] and "multi_edit" not in model.calls[0]["tools"]
+    assert not {"ask_user", "update_todos", "multi_edit"} & {t.name for t in assistant._subagent_tools()}
+
+
+def test_the_picked_model_is_used_and_an_unknown_one_falls_back():
+    for picked, used in (("qwen", "qwen"), ("gone", None), ("", None)):
+        models = FakeModels(ScriptedChatModel(["ok"]))
+        chat(CodeAssistant(FakeRuntime(), models, None, FakeActivity(), EditorBridge()), message="hi", model=picked)
+        assert set(models.asked) == {used}
+
+
+def test_the_chat_lists_the_configured_models(client):
+    response = client.get(f"{API}/code/models")
+    assert response.status_code == 200 and isinstance(response.json()["data"], list)
+
+
+def test_what_it_said_between_the_steps_is_in_the_history():
+    from corewishlib.ai import Message
+
+    from secondme.application.code.assistant import history_items
+
+    read = ToolCall(id="1", name="read_file", arguments={"path": "a"})
+    items = history_items([Message.user("fix it"), Message.assistant("I look first.", [read]), Message.tool("1", "x"),
+                           Message.assistant("Fixed.")])
+    assert [i["type"] for i in items] == ["user", "text", "step", "answer"] and items[1]["text"] == "I look first."

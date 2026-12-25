@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+from typing import Any, Literal
 from uuid import uuid4
+
+from pydantic import BaseModel, Field, ValidationError
 
 from corewishlib.ai import ToolError, tool
 from corewishlib.exceptions import NotFoundException
@@ -21,7 +25,41 @@ from secondme.application.common.model_options import image_type
 from secondme.application.common.scope import current_scope
 
 # Tools that change the project: taken away in plan mode.
-CHANGING_TOOLS = {"edit_file", "write_file", "delete_file", "rename_file", "run_command", "stop_command", "create_image"}
+CHANGING_TOOLS = {"edit_file", "multi_edit", "write_file", "delete_file", "rename_file", "run_command", "stop_command",
+                  "create_image"}
+
+
+class Edit(BaseModel):
+    old_text: str = Field(description="Exact text to replace, copied from read_file without the line numbers.")
+    new_text: str = Field(description="Replacement text.")
+    replace_all: bool = Field(default=False, description="Replace every occurrence instead of exactly one.")
+
+
+class Todo(BaseModel):
+    content: str = Field(description="The step, short and concrete, e.g. \"Add the login test\".")
+    status: Literal["pending", "in_progress", "completed"] = "pending"
+
+
+class Option(BaseModel):
+    label: str = Field(description="The choice, a few words.")
+    description: str = Field(default="", description="What it means or costs, one sentence.")
+
+
+def items_of(kind: type[BaseModel], value: Any) -> list[dict]:
+    """A list argument as plain dicts. Models sometimes send a list as JSON text, or only the texts of its items."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            raise ToolError("Send a list, not text") from None
+    if not isinstance(value, list) or not value:
+        raise ToolError("Send a list with at least one item")
+    first = next(iter(kind.model_fields))
+    try:
+        return [kind.model_validate({first: item} if isinstance(item, str) else item).model_dump() for item in value]
+    except ValidationError as exc:
+        problem = exc.errors()[0]
+        raise ToolError(f"Wrong item: {'.'.join(map(str, problem['loc']))}: {problem['msg']}") from None
 
 
 def _owner() -> str:
@@ -65,10 +103,10 @@ def editor_tools(bridge: EditorBridge) -> list:
 
     @tool
     async def list_files(pattern: str = "**/*") -> str:
-        """List the project's files (skips .git, node_modules, build folders).
+        """List the project's files (without .git and what .gitignore leaves out).
 
         Args:
-            pattern: Glob relative to the project root, e.g. "src/**/*.py".
+            pattern: Glob relative to the project root, e.g. "src/**/*.py". "*.py" finds them in every folder.
         """
         return await bridge.call("list_files", {"pattern": pattern})
 
@@ -84,25 +122,45 @@ def editor_tools(bridge: EditorBridge) -> list:
         return await bridge.call("read_file", {"path": path, "start_line": start_line, "end_line": end_line})
 
     @tool
-    async def search(text: str, pattern: str = "**/*") -> str:
-        """Find lines containing text across the project (case-insensitive).
+    async def search(text: str, pattern: str = "**/*", regex: bool = False, context_lines: int = 0,
+                     include_ignored: bool = False) -> str:
+        """Find lines across the project (case-insensitive, fast also in big projects).
 
         Args:
-            text: Text to search for.
+            text: Text to search for, or a regular expression when regex is true.
             pattern: Glob of the files to search, e.g. "**/*.ts".
+            regex: text is a regular expression, e.g. "def (get|set)_user" or "TODO|FIXME".
+            context_lines: Also show this many lines around each hit (max 10).
+            include_ignored: Also search files that .gitignore leaves out (node_modules, build output).
         """
-        return await bridge.call("search", {"text": text, "pattern": pattern})
+        return await bridge.call("search", {"text": text, "pattern": pattern, "regex": regex,
+                                            "context_lines": max(0, min(context_lines, 10)),
+                                            "include_ignored": include_ignored})
 
     @tool
-    async def edit_file(path: str, old_text: str, new_text: str) -> str:
+    async def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
         """Replace one exact occurrence of old_text with new_text. The user sees the diff and may reject it.
 
         Args:
             path: Path relative to the project root.
-            old_text: Exact text to replace (must occur exactly once; read the file first).
+            old_text: Exact text to replace, without the line numbers (must occur exactly once, unless replace_all;
+                read the file first).
             new_text: Replacement text.
+            replace_all: Replace every occurrence, e.g. to rename a variable.
         """
-        return await bridge.call("edit_file", {"path": path, "old_text": old_text, "new_text": new_text})
+        return await bridge.call("edit_file", {"path": path, "old_text": old_text, "new_text": new_text,
+                                               "replace_all": replace_all})
+
+    @tool
+    async def multi_edit(path: str, edits: list[Edit]) -> str:
+        """Make several changes to one file at once: use it instead of several edit_file calls on the same file.
+        The edits are applied in order; if one doesn't fit, none is made. The user sees one diff.
+
+        Args:
+            path: Path relative to the project root.
+            edits: The changes, in order; each sees the text the ones before it made.
+        """
+        return await bridge.call("multi_edit", {"path": path, "edits": items_of(Edit, edits)})
 
     @tool
     async def write_file(path: str, content: str) -> str:
@@ -173,8 +231,39 @@ def editor_tools(bridge: EditorBridge) -> list:
         """
         return await bridge.call("get_diagnostics", {"path": path})
 
-    return [list_files, read_file, search, edit_file, write_file, delete_file, rename_file, run_command, command_output,
+    return [list_files, read_file, search, edit_file, multi_edit, write_file, delete_file, rename_file, run_command, command_output,
             stop_command, get_diagnostics]
+
+
+def talking_tools(bridge: EditorBridge) -> list:
+    """What the agent uses to keep the person informed: its to-do list, and a question with choices."""
+
+    @tool
+    async def update_todos(todos: list[Todo]) -> str:
+        """Show the user your to-do list for this task, or update it. Use it for work with three or more steps:
+        write the list first, then call it again whenever a step starts or is done. Not for small jobs.
+
+        Args:
+            todos: The whole list, every time. Exactly one step is in_progress while you work.
+        """
+        progress.emit("todos", todos=items_of(Todo, todos))
+        return "The user sees the list. Go on with the step that is in progress."
+
+    @tool
+    async def ask_user(question: str, options: list[Option], multiple: bool = False) -> str:
+        """Ask the user to choose, when the work depends on a decision that only they can make: unclear
+        requirements, or several good ways with different results. Not for things you can find out yourself, and
+        not to ask for permission (changes and commands already ask).
+
+        Args:
+            question: One clear question.
+            options: 2 to 4 choices, the one you recommend first. The user can also write their own answer.
+            multiple: The user may pick several.
+        """
+        return await bridge.call("ask_user", {"question": question, "options": items_of(Option, options)[:6],
+                                              "multiple": multiple})
+
+    return [update_todos, ask_user]
 
 
 def image_tool(bridge: EditorBridge, images: IImageGenerator | None):
