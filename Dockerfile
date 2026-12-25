@@ -13,7 +13,7 @@ WORKDIR /app
 
 COPY --from=corewishlib pyproject.toml README.md /opt/corewishlib/
 COPY --from=corewishlib corewishlib /opt/corewishlib/corewishlib
-RUN pip install "/opt/corewishlib[fastapi,database,migrations,ai,ai-openai,auth,crypto]"
+RUN pip install "/opt/corewishlib[fastapi,database,migrations,ai,ai-openai,auth,crypto,compression]"
 
 COPY pyproject.toml README.md main.py ./
 COPY src ./src
