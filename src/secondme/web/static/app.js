@@ -1512,7 +1512,7 @@ pages.builder = async () => {
 // -- integrations
 pages.integrations = async () => {
   const runners = await api("/runners");
-  const s = session.status?.deployment === "server" ? { claude_code: {}, vscode: { snippet: {} }, mcp_env: {}, mcp_command: ["python"], recent_calls: [], frozen: false, server: true }
+  const s = session.status?.deployment === "server" ? { claude_code: {}, vscode: { snippet: {} }, mcp_env: {}, mcp_command: ["python"], recent_calls: [], server: true }
     : await api("/integrations");
   const cc = s.claude_code, vs = s.vscode;
   const state = (on, yes = "Connected", no = "Not connected") => `<span class="status-line"><span class="dot ${on ? "on" : ""}"></span>${on ? yes : no}</span>`;
@@ -1520,7 +1520,6 @@ pages.integrations = async () => {
   const mcpCmd = `claude mcp add --scope user secondme ${Object.entries(s.mcp_env).map(([k, v]) => `-e ${k}=${v} `).join("")}-- "${s.mcp_command[0]}" ${s.mcp_command.slice(1).join(" ")}`;
   view.innerHTML = `<div class="page">
     ${head("Integrations", "One MCP server gives Claude Code and VS Code your memory, library, skills and teams.")}
-    ${s.frozen ? `<div class="card card-body" style="margin-bottom:16px">The packaged app can't be an MCP server (no console). Run SecondMe from its Python install to connect.</div>` : ""}
     <div class="grid g2 even">
       <section class="card"><div class="card-head"><h2>Claude Code</h2>${state(cc.mcp_registered)}</div>
         <div class="card-body stack">

@@ -39,11 +39,8 @@ class IntegrationService:
     # -- commands ---------------------------------------------------------------
 
     @property
-    def frozen(self) -> bool:
-        return bool(getattr(sys, "frozen", False))
-
-    @property
     def python(self) -> str:
+        """Python, or the packaged app: it runs `-m module` as well (packaging/launcher.py)."""
         return Path(sys.executable).as_posix()
 
     def mcp_command(self) -> list[str]:
@@ -66,7 +63,6 @@ class IntegrationService:
         vscode = _read_json(self.vscode_mcp_path)
         hooks_text = json.dumps(settings.get("hooks", {}))
         return {
-            "frozen": self.frozen,
             "mcp_command": self.mcp_command(),
             "mcp_env": self.mcp_env(),
             "claude_code": {
@@ -87,7 +83,6 @@ class IntegrationService:
     # -- Claude Code: MCP ---------------------------------------------------------
 
     def connect_claude_code(self) -> str:
-        self._require_python()
         claude = shutil.which("claude")
         if not claude:
             raise RuntimeError("The `claude` command was not found on PATH. Install Claude Code first.")
@@ -114,8 +109,6 @@ class IntegrationService:
 
     def set_hooks(self, enabled: bool) -> dict:
         """Add/remove SecondMe's SessionStart + UserPromptSubmit hooks in ~/.claude/settings.json."""
-        if enabled:
-            self._require_python()
         path = self.claude_home / "settings.json"
         settings = _read_json(path, strict=True)
         hooks = settings.setdefault("hooks", {})
@@ -146,8 +139,6 @@ class IntegrationService:
         return entry
 
     def connect_vscode(self, enabled: bool = True) -> dict:
-        if enabled:
-            self._require_python()
         data = _read_json(self.vscode_mcp_path, strict=True)
         servers = data.setdefault("servers", {})
         if enabled:
@@ -201,15 +192,6 @@ class IntegrationService:
             encoding="utf-8",
         )
         return file.as_posix()
-
-    # -- helpers -------------------------------------------------------------------
-
-    def _require_python(self) -> None:
-        if self.frozen:
-            raise RuntimeError(
-                "The packaged app has no console, so it cannot be an MCP server. Install SecondMe with Python "
-                "(pip install -e .) and connect from that install — see README › Claude Code & VS Code."
-            )
 
 
 def _proprietary(meta: dict, folder: Path) -> bool:

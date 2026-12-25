@@ -88,7 +88,7 @@ cp .env.server.example .env        # set SECRET_KEY, POSTGRES_PASSWORD, PUBLIC_U
 docker compose up -d --build       # app + Postgres/pgvector + Redis on :8765
 ```
 
-On each developer's computer: `pip install secondme` (from this repo), then
+On each developer's computer: install the app (see *Installers*) or `pip install secondme` (from this repo), then
 `secondme-client login --server <url>`, `secondme-client import-claude` (uploads your Claude Code skills and
 memories), and register the MCP server below. Access tokens are managed on the Account page.
 
@@ -206,22 +206,25 @@ VS Code user `mcp.json`:
 ```
 
 The MCP server and hooks use the same `~/.secondme` database; the app doesn't have to be running.
-They need the Python install (the packaged .exe has no console for stdio).
+In the installed app, `SecondMe.exe` (Linux: `/opt/secondme/SecondMe`) takes the place of `python.exe` in these commands.
 
-## Build the desktop app
+## Installers (no Python needed)
+
+`.github/workflows/desktop-build.yml` tests the code, builds the installers on GitHub, installs them and checks the
+installed app. Push a tag to publish them on the Releases page:
 
 ```bash
-python packaging/build.py            # add --console to see logs
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
-| OS | Output |
+| File | Install |
 |---|---|
-| Windows | `dist/SecondMe/SecondMe.exe`, `dist/SecondMe-windows.zip` |
-| macOS | `dist/SecondMe.app`, `dist/SecondMe-macos.zip` |
-| Linux | `dist/SecondMe/SecondMe`, `dist/SecondMe-linux.tar.gz` (needs GTK WebKit, falls back to the browser) |
+| `SecondMe-Setup.exe` (Windows 10 / 11) | Double-click; no administrator rights needed. Not signed: *More info > Run anyway* |
+| `secondme.deb` (Ubuntu 22.04 or newer) | `sudo apt install ./secondme.deb` |
 
-PyInstaller builds for the OS it runs on. `.github/workflows/desktop-build.yml` builds all three
-(tests first) on a tag push or manual run.
+On your own computer `pyinstaller packaging/secondme.spec` builds the app into `dist/SecondMe`
+(macOS: `dist/SecondMe.app`; Linux needs `pip install "PyGObject<3.51"`).
 
 ## Architecture
 

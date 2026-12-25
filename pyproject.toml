@@ -26,7 +26,7 @@ dependencies = [
     "python-docx>=1.1",  # read Word files
     "pandas>=2.2",  # the brain's code runner: data analysis
     "matplotlib>=3.8",  # the brain's code runner: charts
-    "corewishlib[fastapi,database,migrations,ai,ai-openai,auth,crypto]>=4.0.0",
+    "corewishlib[fastapi,database,migrations,ai,ai-openai,auth,crypto,compression]>=4.0.0",
 ]
 
 [project.optional-dependencies]
