@@ -5,6 +5,7 @@ Modes (picked in the extension): ask / acceptEdits / auto only change what the e
 person before doing; plan takes the changing tools away so the agent explores and proposes a plan.
 Long conversations are compacted: the older part is replaced by a summary written by the model.
 Every chat is saved (session history), so it can be opened and continued later, also after a restart.
+Work that is stopped or fails halfway is kept too: the files were already changed, so the next message must know.
 """
 
 from __future__ import annotations
@@ -40,6 +41,11 @@ JOINED_START = "(The user sent this while you were working - take it into accoun
 STEP_LIMIT_START = "(Step limit reached)"
 STEP_LIMIT_PROMPT = STEP_LIMIT_START + """ You used all the steps for this message. Don't call tools now: tell the user
 what you found and changed so far and what is left to do. They can say "continue" and you go on from there."""
+CUT_OFF_RESULT = "(No result: the work was stopped or failed here. It may be half done, so check before you rely on it.)"
+CUT_OFF_ANSWER = "(The work was cut off here, before it was finished.)"
+KEEP_RESULTS = 8  # the newest messages whose tool results stay complete when a long task is shortened
+SHORT_RESULT = 300  # characters kept of an older tool result
+SHORTENED = "\n… (older output shortened to save context: run the tool again if you need it)"
 STOPPED_ANSWER = 'I stopped before finishing (step limit). Say "continue" and I\'ll go on from where I stopped.'
 
 logger = logging.getLogger(__name__)
@@ -106,7 +112,7 @@ class CodeAssistant:
 
         parts = [CODE_PROMPT.format(project=project or "the open folder"),
                  f"Now: {datetime.now().strftime('%Y-%m-%d %H:%M')}."]
-        if project and not history:  # the project's memories, once per conversation
+        if project:  # its memories; every time, because the system prompt isn't part of the saved conversation
             briefing = render_context(await self._memory.project_context(project, message), max_chars=3000)
             parts.append(f"What SecondMe knows about this project and the user:\n{briefing}")
         if context:
@@ -119,7 +125,7 @@ class CodeAssistant:
             parts.append(PLAN_RULES)
             tools = [t for t in tools if t.name not in CHANGING_TOOLS and t.name != "remember"]
 
-        model = _WithInbox(self._models.get_model(None), lambda: self._take(key))
+        model = _WithInbox(self._models.get_model(None), lambda: self._take(key), self._fit, message)
         agent = Agent(model=model, tools=tools, system_prompt="\n\n".join(parts),
                       max_iterations=max(self._models.max_iterations, self._max_steps), name="code")
         user = model_options.attach_images(Message.user(message), images or [])
@@ -135,6 +141,10 @@ class CodeAssistant:
                     executions += result.tool_executions
                 if result.stop_reason == MAX_ITERATIONS:  # out of steps mid-task: say where it is, not nothing
                     await self._report_progress(agent, result)
+        except BaseException:  # the person pressed Stop (cancelled), or the model failed
+            self._conversations[key] = _closed(model.messages or history + [user])
+            self._save(conversation_id, project, self._conversations[key])
+            raise
         finally:
             self._inbox.pop(key, None)
 
@@ -238,35 +248,71 @@ class CodeAssistant:
         except Exception:  # the answer matters more than its copy in the history
             logger.exception("Could not save code chat %s", conversation_id)
 
+    async def _fit(self, messages: list[Message], request: str) -> bool:
+        """Keep a running task inside the model's context: shorten old tool results and, if that isn't enough,
+        replace everything before the current step with a summary. Changes *messages*, the agent's own list.
+        False: the summary failed, don't try again in this task."""
+        if estimate_tokens(messages) <= self._compact_at:
+            return True
+        # The current step (the last answer, its tool results, what the user added) stays: the model hasn't seen it yet.
+        step = len(messages) - 1
+        while step > 0 and (messages[step].tool_call_id or messages[step].content.startswith(JOINED_START)):
+            step -= 1
+        old = min(step, max(0, len(messages) - KEEP_RESULTS))
+        messages[:old] = [_shortened(m) for m in messages[:old]]
+        if estimate_tokens(messages) <= self._compact_at or estimate_tokens(messages[:step]) <= self._compact_at // 4:
+            return True  # it fits, or the current step itself is what is big: a summary wouldn't help
+        summary = await self._summary(messages[:step])
+        if not summary:
+            return False
+        start = f"{SUMMARY_START}\n{summary}"
+        if messages[step].role == "user":
+            messages[:step] = [Message.user(start), Message.assistant("Understood. I'll continue from there.")]
+        else:
+            messages[:step] = [Message.user(f"{start}\n\nThe user's request you are working on:\n{request}")]
+        return True
+
     async def _compacted(self, history: list[Message]) -> list[Message]:
-        progress.emit("compact", "Compacting the conversation to save context")
-        try:
-            with progress.streaming(False):  # the summary is not part of the answer
-                response = await self._models.get_model(None).complete(
-                    [Message.user(COMPACT_PROMPT + transcript(history))], system="You summarize coding sessions.")
-            summary = (response.message.content or "").strip()
-        except Exception:
-            summary = ""
+        summary = await self._summary(history)
         if not summary:  # the model failed: keep the latest turns instead
             starts = [i for i, m in enumerate(history) if m.role == "user"]
             return history[starts[-1]:] if starts else history
         return [Message.user(f"{SUMMARY_START}\n{summary}"),
                 Message.assistant("Understood. I'll continue from there.")]
 
+    async def _summary(self, history: list[Message]) -> str:
+        """The conversation so far, summarized by the model; "" when that failed."""
+        progress.emit("compact", "Compacting the conversation to save context")
+        try:
+            with progress.streaming(False):  # the summary is not part of the answer
+                response = await self._models.get_model(None).complete(
+                    [Message.user(COMPACT_PROMPT + transcript(history))], system="You summarize coding sessions.")
+            return (response.message.content or "").strip()
+        except Exception:
+            logger.exception("Could not summarize the conversation")
+            return ""
+
 
 class _WithInbox:
     """The chat model, plus: before each model call, messages the user sent meanwhile join the conversation
-    (like typing to Claude Code while it works)."""
+    (like typing to Claude Code while it works), and a conversation that got too long is shortened."""
 
-    def __init__(self, model, take):
+    def __init__(self, model, take, fit, request: str):
         self._model = model
         self._take = take
+        self._fit = fit
+        self._request = request  # what the user wants, also when the conversation is replaced with a summary
+        self.messages: list[Message] = []  # the agent's own history: what was done so far, if the work is cut off
 
     async def complete(self, messages, tools=(), system=None):
-        if isinstance(messages, list):  # the agent's own history: what is added here stays in the conversation
+        if isinstance(messages, list):  # the agent's own history: what is changed here stays in the conversation
+            self.messages = messages
             for text in self._take():
                 messages.append(Message.user(f"{JOINED_START}\n{text}"))
+                self._request += f"\n{text}"
                 progress.emit("user_added", truncate(text, 200))
+            if self._fit and not await self._fit(messages, self._request):
+                self._fit = None
         return await self._model.complete(messages, tools, system)
 
 
@@ -282,6 +328,25 @@ def estimate_tokens(messages: list[Message]) -> int:
         chars += len(m.content or "") + sum(len(json.dumps(c.arguments)) for c in m.tool_calls)
         chars += 4 * IMAGE_TOKENS * len(model_options.images_of(m))
     return chars // 4
+
+
+def _shortened(message: Message) -> Message:
+    """A tool result cut to its start (the first line says what happened, e.g. "exit 0"); others stay as they are."""
+    if not message.tool_call_id or len(message.content or "") <= SHORT_RESULT + len(SHORTENED):
+        return message
+    return message_from_wire({**message_to_wire(message), "content": message.content[:SHORT_RESULT] + SHORTENED})
+
+
+def _closed(messages: list[Message]) -> list[Message]:
+    """A cut-off conversation that can go on: models refuse one with a tool call that has no result."""
+    answered = {m.tool_call_id for m in messages if m.tool_call_id}
+    closed = list(messages) + [
+        message_from_wire({"role": "tool", "content": CUT_OFF_RESULT, "tool_call_id": call.id, "is_error": True})
+        for m in messages for call in m.tool_calls if call.id not in answered
+    ]
+    if closed[-1].role != "assistant":  # some models want user and assistant to take turns
+        closed.append(Message.assistant(CUT_OFF_ANSWER))
+    return closed
 
 
 def transcript(messages: list[Message], limit: int = 200000) -> str:

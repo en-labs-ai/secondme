@@ -11,6 +11,9 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { inside, isSecret, needsApproval, realRelative } = require("./lib/safety");
+const { shellCommand, systemLine } = require("./lib/shell");
+const { cut, diffLines, diffStat, replaceOnce, tail } = require("./lib/text");
 
 const SKIP = "**/{.git,node_modules,.venv,venv,__pycache__,dist,build,target,out,.idea,.gradle}/**";
 const MAX_RESULT = 30000; // characters of one tool result sent back to the model
@@ -33,6 +36,7 @@ function activate(context) {
     vscode.commands.registerCommand("secondme.setToken", () => setToken(context)),
     vscode.commands.registerCommand("secondme.askAboutSelection", () => chat.askAboutSelection()),
   );
+  return context.extensionMode === vscode.ExtensionMode.Test ? { chat } : undefined; // for integration/index.js
 }
 
 function deactivate() {}
@@ -122,6 +126,7 @@ class ChatView {
     this.seq = 0;
     this.running = {}; // server tool name -> ids of its steps still running
     this.jobs = new Map(); // background commands: id -> { command, child, output, done, code, waiters }
+    this.joining = []; // messages sent while working, on their way into the running task: { seq, id, text, images }
     this.waiting = []; // messages sent while working that the server couldn't take: sent next
     // ask: confirm edits + commands · acceptEdits: confirm commands · auto: confirm nothing · plan: look, then propose
     this.mode = context.globalState.get("secondme.mode", "ask");
@@ -168,7 +173,7 @@ class ChatView {
   }
 
   newChat() {
-    this.stop();
+    this.stop(true);
     this.conversationId = null;
     this.post({ type: "clear" });
   }
@@ -222,7 +227,7 @@ class ChatView {
       return;
     }
     await vscode.commands.executeCommand("secondme.chat.focus");
-    this.stop();
+    this.stop(true);
     this.post({ type: "clear" });
     for (const item of chat.items) {
       if (item.type === "step") {
@@ -243,16 +248,26 @@ class ChatView {
     this.post({ type: "prefill", text: "Explain the selected code" });
   }
 
-  stop() {
+  // quiet: another chat opens, so nothing more is said about this one
+  stop(quiet = false) {
+    const dropped = [...this.joining.splice(0), ...this.waiting.splice(0)]; // never sent, also not to the next chat
+    if (dropped.length) this.post({ type: "dropped", ids: dropped.map((m) => m.id) });
     if (!this.run) return;
+    this.run.quiet = quiet;
     this.run.controller.abort(); // the server sees the closed stream and stops working
-    for (const resolve of this.decisions.values()) resolve({ ok: false, note: "" });
-    this.decisions.clear();
+    this.dropDecisions();
     this.run = null;
     this.post({ type: "status", running: false });
   }
 
-  async send(text, images, mode) {
+  // Open questions of a task that ended: answered with "no".
+  dropDecisions() {
+    for (const resolve of this.decisions.values()) resolve({ ok: false, note: "" });
+    this.decisions.clear();
+  }
+
+  // id: the message is already in the chat (it was waiting for the task before it)
+  async send(text, images, mode, id) {
     if (!text.trim()) return;
     if (text.trim() === "/compact") return this.compact();
     if (text.trim() === "/clear") return this.newChat();
@@ -261,10 +276,11 @@ class ChatView {
     const conn = await connection(this.context);
     this.conversationId = this.conversationId || crypto.randomUUID(); // known before the first answer: new messages can join
     // mode: a one-off mode ("Yes, go ahead" after a plan) or the picked one
-    const run = { controller: new AbortController(), tools: Promise.resolve(), mode: mode || this.mode };
+    // secrets: secret files the person let it read in this task
+    const run = { controller: new AbortController(), tools: Promise.resolve(), mode: mode || this.mode, secrets: new Set() };
     this.running = {};
     this.run = run;
-    this.post({ type: "user", text, images });
+    this.post(id ? { type: "sent", id } : { type: "user", text, images });
     this.post({ type: "status", running: true });
     const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
     const body = {
@@ -278,38 +294,43 @@ class ChatView {
       if (!response.ok) throw new Error(await problem(response, conn));
       await readEvents(response, (event) => this.onEvent(event, run, conn));
     } catch (error) {
+      if (run.quiet) return;
       if (error.name === "AbortError") this.post({ type: "notice", text: "Stopped." });
       else if (error.message === "fetch failed") this.post({ type: "error", text: `Can't reach SecondMe at ${conn.server} — is the app running?` });
       else this.post({ type: "error", text: String(error.message || error) });
     } finally {
       if (this.run === run) {
         this.run = null;
+        this.dropDecisions();
         this.post({ type: "status", running: false });
-        const next = this.waiting.shift(); // a message that came too late to join: it goes now
-        if (next) this.send(next.text, next.images);
+        this.waiting.push(...this.joining.splice(0)); // the task ended before it took them in
+        const next = this.waiting.sort((a, b) => a.seq - b.seq).shift(); // came too late to join: it goes now
+        if (next) this.send(next.text, next.images, undefined, next.id);
       }
     }
   }
 
   // Sent while SecondMe works: the running task takes it in at its next step (like typing to Claude Code meanwhile).
   async addToRunning(text, images) {
-    const id = `u${++this.seq}`;
-    this.post({ type: "user", text, images, id, queued: true });
+    const seq = ++this.seq;
+    const entry = { seq, id: `u${seq}`, text, images };
+    this.post({ type: "user", text, images, id: entry.id, queued: true });
     if (!images.length) {
+      this.joining.push(entry); // before the request: the task can take it in before the answer to it arrives
       const conn = await connection(this.context);
       try {
         const response = await fetch(`${conn.api}/code/conversations/${this.conversationId}/messages`, {
           method: "POST", headers: conn.headers, body: JSON.stringify({ message: text }),
         });
-        if (response.ok) {
-          (this.joining = this.joining || []).push(id);
-          return;
-        }
+        if (response.ok) return;
       } catch {
         // not reachable: send it after this task
       }
+      const at = this.joining.indexOf(entry);
+      if (at < 0) return; // stopped or sent meanwhile
+      this.joining.splice(at, 1);
     }
-    this.waiting.push({ text, images, id });
+    this.waiting.push(entry);
   }
 
   onEvent(event, run, conn) {
@@ -324,8 +345,8 @@ class ChatView {
     } else if (event.kind === "turn") {
       this.post({ type: "turn" });
     } else if (event.kind === "user_added") {
-      const id = (this.joining || []).shift();
-      if (id) this.post({ type: "joined", id });
+      const entry = this.joining.shift();
+      if (entry) this.post({ type: "joined", id: entry.id });
     } else if (event.kind === "compact") {
       this.post({ type: "notice", text: "Compacting the conversation to save context…" });
     } else if (event.kind === "editor_tool") {
@@ -359,7 +380,7 @@ class ChatView {
     try {
       await fetch(`${conn.api}/code/tool-results/${event.id}`, {
         method: "POST", headers: conn.headers, signal: run.controller.signal,
-        body: JSON.stringify({ result: cut(result), is_error: isError }),
+        body: JSON.stringify({ result: cut(result, MAX_RESULT), is_error: isError }),
       });
     } catch {
       // stopped meanwhile
@@ -369,7 +390,10 @@ class ChatView {
   async tool(name, args, run) {
     const root = projectRoot();
     if (name === "list_files") return listFiles(root, args.pattern || "**/*");
-    if (name === "read_file") return readFile(root, args.path, args.start_line || 1, args.end_line || 400);
+    if (name === "read_file") {
+      await this.askForSecret(root, args.path, run);
+      return readFile(root, args.path, args.start_line || 1, args.end_line || 400);
+    }
     if (name === "search") return search(root, args.text || "", args.pattern || "**/*");
     if (name === "get_diagnostics") return diagnostics(root, args.path || "");
     if (name === "edit_file") return this.editFile(root, args, run);
@@ -383,39 +407,45 @@ class ChatView {
     throw new Error(`Unknown tool ${name}`);
   }
 
+  // Ask the person when the action needs it (lib/safety.js says when); throws when they say no.
+  async approve(kind, run, root, uris, title, detail, refusal) {
+    if (!needsApproval(kind, run.mode, ...uris.flatMap((uri) => pathsOf(root, uri)))) return;
+    const decision = await this.ask(title, detail, kind);
+    if (!decision.ok || this.run !== run) throw new Error(`${refusal}${decision.note ? ` They said: ${decision.note}` : ""}`);
+  }
+
+  // Files that may hold passwords or keys are only read with the person's OK, in every mode; once per task.
+  async askForSecret(root, rel, run) {
+    const uri = fileUri(root, rel);
+    if (run.secrets.has(uri.fsPath) || !(await exists(uri))) return;
+    await this.approve("read", run, root, [uri], `Let SecondMe read ${rel}?`,
+      "It may hold passwords or keys. What is read goes to the AI model and is saved with the chat.",
+      `The user did not allow reading ${rel} (it may hold secrets). Go on without it.`);
+    run.secrets.add(uri.fsPath);
+  }
+
   async editFile(root, args, run) {
-    const uri = inside(root, args.path);
+    const uri = fileUri(root, args.path);
     if (!(await exists(uri))) throw new Error(`No such file: ${args.path} — use write_file to create it`);
-    const text = await readText(uri);
-    let oldText = args.old_text || "";
-    let newText = args.new_text || "";
-    if (!oldText) throw new Error("old_text is empty");
-    let count = occurrences(text, oldText);
-    if (count === 0 && text.includes("\r\n") && !oldText.includes("\r\n")) { // a Windows file: match its line endings
-      oldText = oldText.replace(/\n/g, "\r\n");
-      newText = newText.replace(/\r?\n/g, "\r\n");
-      count = occurrences(text, oldText);
-    }
-    if (count !== 1) {
-      throw new Error(`old_text occurs ${count} times in ${args.path}; it must occur exactly once (read the file and copy the text exactly)`);
-    }
-    return this.change(uri, args.path, text, text.replace(oldText, () => newText), run, false);
+    const make = (text) => replaceOnce(text, args.old_text || "", args.new_text || "", args.path);
+    return this.change(root, uri, args.path, make, run, { redo: true });
   }
 
   async writeFile(root, args, run) {
-    const uri = inside(root, args.path);
-    const isNew = !(await exists(uri));
-    const before = isNew ? "" : await readText(uri);
-    let content = args.content || "";
-    if (before.includes("\r\n") && !content.includes("\r\n")) content = content.replace(/\n/g, "\r\n");
-    return this.change(uri, args.path, before, content, run, isNew);
+    const uri = fileUri(root, args.path);
+    const content = args.content || "";
+    const make = (text) => (text.includes("\r\n") && !content.includes("\r\n") ? content.replace(/\n/g, "\r\n") : content);
+    return this.change(root, uri, args.path, make, run, { isNew: !(await exists(uri)) });
   }
 
-  // Show the change as a diff, ask (unless edits are auto-accepted), then apply it.
-  async change(uri, rel, before, after, run, isNew) {
+  // Show the change as a diff, ask (unless edits are auto-accepted), then apply it. make: old text -> new text.
+  // redo: make can be used again when the person changed the file meanwhile.
+  async change(root, uri, rel, make, run, { isNew = false, redo = false }) {
     rel = rel.replace(/\\/g, "/");
+    let before = isNew ? "" : await editableText(uri);
+    let after = make(before);
     if (before === after) return `${rel} already has this content (nothing changed)`;
-    if (run.mode === "ask") { // acceptEdits / auto: apply directly (Ctrl+Z undoes it)
+    if (needsApproval("edit", run.mode, ...pathsOf(root, uri))) { // else applied directly (Ctrl+Z undoes it)
       const proposed = vscode.Uri.from({ scheme: "secondme-proposed", path: `/${rel}`, query: `p${++this.seq}` });
       const empty = vscode.Uri.from({ scheme: "secondme-proposed", path: `/${rel}`, query: "empty" });
       this.proposals.texts.set(proposed.toString(), after);
@@ -426,6 +456,13 @@ class ChatView {
       if (!decision.ok || this.run !== run) {
         throw new Error(`The user rejected this change to ${rel}.${decision.note ? ` They said: ${decision.note}` : ""}`);
       }
+      // The person may have worked on the file while the question was open: never write over that.
+      const changed = isNew ? await exists(uri) : (await editableText(uri)) !== before;
+      if (changed && !redo) throw new Error(`${rel} changed while the user was deciding, so nothing was written. Read it again and redo the change.`);
+      if (changed) {
+        before = await editableText(uri);
+        after = make(before);
+      }
     }
     await applyText(uri, after, isNew);
     this.post({ type: "diff", path: rel, isNew, stat: diffStat(before, after), lines: diffLines(before, after) });
@@ -435,15 +472,11 @@ class ChatView {
   // A picture SecondMe created: shown in the chat, saved in the project (asks first in "ask" mode).
   async saveImage(root, args, run) {
     const rel = String(args.path || "").replace(/\\/g, "/");
-    const uri = inside(root, rel);
+    const uri = fileUri(root, rel);
     const existed = await exists(uri);
     this.post({ type: "image", path: rel, media_type: args.media_type, data: args.data });
-    if (run.mode === "ask") {
-      const decision = await this.ask(existed ? `Replace ${rel} with this picture?` : `Save this picture as ${rel}?`, args.prompt || "", "image");
-      if (!decision.ok || this.run !== run) {
-        throw new Error(`The user rejected this picture.${decision.note ? ` They said: ${decision.note}` : ""}`);
-      }
-    }
+    await this.approve("image", run, root, [uri], existed ? `Replace ${rel} with this picture?` : `Save this picture as ${rel}?`,
+      args.prompt || "", "The user rejected this picture.");
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
     await vscode.workspace.fs.writeFile(uri, Buffer.from(args.data || "", "base64"));
     return `${existed ? "replaced" : "saved"} the picture as ${rel}`;
@@ -451,28 +484,22 @@ class ChatView {
 
   // Deleting asks unless the mode is Auto; it goes to the recycle bin.
   async deleteFile(root, rel, run) {
-    const uri = inside(root, rel);
+    const uri = fileUri(root, rel);
     if (uri.fsPath === root.fsPath) throw new Error("Refusing to delete the project folder itself");
     if (!(await exists(uri))) throw new Error(`No such file or folder: ${rel}`);
     const folder = (await vscode.workspace.fs.stat(uri)).type === vscode.FileType.Directory;
-    const decision = run.mode === "auto" ? { ok: true, note: "" }
-      : await this.ask(`Delete ${folder ? "the folder" : ""} ${rel}?`.replace("  ", " "), "It goes to the recycle bin.", "delete");
-    if (!decision.ok || this.run !== run) {
-      throw new Error(`The user did not allow deleting ${rel}.${decision.note ? ` They said: ${decision.note}` : ""}`);
-    }
+    await this.approve("delete", run, root, [uri], `Delete ${folder ? "the folder " : ""}${rel}?`, "It goes to the recycle bin.",
+      `The user did not allow deleting ${rel}.`);
     await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
     return `deleted ${rel}`;
   }
 
   async renameFile(root, rel, newRel, run) {
-    const source = inside(root, rel);
-    const target = inside(root, newRel || "");
+    const source = fileUri(root, rel);
+    const target = fileUri(root, newRel || "");
     if (source.fsPath === root.fsPath || !(await exists(source))) throw new Error(`No such file or folder: ${rel}`);
     if (await exists(target)) throw new Error(`${newRel} already exists`);
-    const decision = run.mode === "auto" ? { ok: true, note: "" } : await this.ask(`Rename ${rel}?`, `${rel} → ${newRel}`, "rename");
-    if (!decision.ok || this.run !== run) {
-      throw new Error(`The user did not allow renaming ${rel}.${decision.note ? ` They said: ${decision.note}` : ""}`);
-    }
+    await this.approve("rename", run, root, [source, target], `Rename ${rel}?`, `${rel} → ${newRel}`, `The user did not allow renaming ${rel}.`);
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)));
     const edit = new vscode.WorkspaceEdit(); // through the editor: open tabs follow the file
     edit.renameFile(source, target, { overwrite: false });
@@ -482,16 +509,14 @@ class ChatView {
 
   async runCommand(root, command, run, background) {
     if (!command.trim()) throw new Error("No command given");
-    const title = background ? "Run this command in the background?" : "Run this command?";
-    const decision = run.mode === "auto" ? { ok: true, note: "" } : await this.ask(title, command, "command");
-    if (!decision.ok || this.run !== run) {
-      throw new Error(`The user did not allow this command.${decision.note ? ` They said: ${decision.note}` : ""}`);
-    }
+    await this.approve("command", run, root, [], background ? "Run this command in the background?" : "Run this command?", command,
+      "The user did not allow this command.");
     if (background) return this.startJob(root, command);
     const timeout = (vscode.workspace.getConfiguration("secondme").get("commandTimeoutSeconds") || 180) * 1000;
     this.output.appendLine(`\n> ${command}`);
     const done = await new Promise((resolve) => {
-      const child = cp.exec(command, { cwd: root.fsPath, timeout, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
+      const [program, args, options] = shellCommand(command);
+      const child = cp.execFile(program, args, { ...options, cwd: root.fsPath, timeout, maxBuffer: 20 * 1024 * 1024 },
         (error, stdout, stderr) => {
           const code = !error ? 0 : error.killed ? `killed after ${timeout / 1000}s` : (error.code ?? 1);
           resolve({ code, text: `${stdout}${stderr}` });
@@ -508,12 +533,15 @@ class ChatView {
   startJob(root, command) {
     const id = `job${++this.seq}`;
     const job = { command, output: "", done: false, code: null, waiters: [] };
-    job.child = cp.spawn(command, { cwd: root.fsPath, shell: true, windowsHide: true });
-    const take = (data) => {
-      job.output += data.toString();
+    const [program, args, options] = shellCommand(command);
+    job.child = cp.spawn(program, args, { ...options, cwd: root.fsPath });
+    const take = (text) => {
+      job.output += text;
       if (job.output.length > 200000) job.output = job.output.slice(-100000);
-      this.output.append(data.toString());
+      this.output.append(text);
     };
+    job.child.stdout.setEncoding("utf8"); // whole letters, also when one is split over two chunks
+    job.child.stderr.setEncoding("utf8");
     job.child.stdout.on("data", take);
     job.child.stderr.on("data", take);
     const finish = (code) => {
@@ -641,16 +669,17 @@ function projectRoot() {
   return folder.uri;
 }
 
-function inside(root, rel) {
-  if (!rel || path.isAbsolute(rel)) throw new Error(`Use a path relative to the project root, not ${JSON.stringify(rel || "")}`);
-  const full = path.resolve(root.fsPath, rel);
-  const back = path.relative(root.fsPath, full);
-  if (back.startsWith("..") || path.isAbsolute(back)) throw new Error(`${rel} is outside the project folder`);
-  return vscode.Uri.file(full);
+function fileUri(root, rel) {
+  return vscode.Uri.file(inside(root.fsPath, rel));
 }
 
 function relative(root, uri) {
   return path.relative(root.fsPath, uri.fsPath).split(path.sep).join("/");
+}
+
+// A file's path in the project and where it really leads (a link can point to a protected file).
+function pathsOf(root, uri) {
+  return [relative(root, uri), realRelative(root.fsPath, uri.fsPath)];
 }
 
 async function exists(uri) {
@@ -662,11 +691,30 @@ async function exists(uri) {
   }
 }
 
-// An open document's text includes the user's unsaved changes.
+function openDocument(uri) {
+  return vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString());
+}
+
+// An open document's text includes the user's unsaved changes. Files that aren't UTF-8 are read by the editor,
+// which knows their encoding (files.encoding).
 async function readText(uri) {
-  const open = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString());
+  const open = openDocument(uri);
   if (open) return open.getText();
-  return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(await vscode.workspace.fs.readFile(uri));
+  } catch {
+    return (await vscode.workspace.openTextDocument(uri)).getText();
+  }
+}
+
+// The text of a file that is going to be changed, exactly as the editor will save it.
+async function editableText(uri) {
+  const text = (await vscode.workspace.openTextDocument(uri)).getText();
+  if (text.includes("\uFFFD") && !Buffer.from(await vscode.workspace.fs.readFile(uri)).includes("\uFFFD")) {
+    throw new Error(`${path.basename(uri.fsPath)} is not in the encoding VS Code reads it with, so saving it would break its special `
+      + "letters. Nothing was changed. Ask the user to set the right files.encoding (e.g. windows1254) in VS Code first.");
+  }
+  return text;
 }
 
 async function listFiles(root, pattern) {
@@ -677,7 +725,7 @@ async function listFiles(root, pattern) {
 }
 
 async function readFile(root, rel, start, end) {
-  const uri = inside(root, rel);
+  const uri = fileUri(root, rel);
   if (!(await exists(uri))) throw new Error(`No such file: ${rel}`);
   const lines = (await readText(uri)).split(/\r?\n/);
   const from = Math.max(1, start);
@@ -691,11 +739,19 @@ async function search(root, text, pattern) {
   const needle = text.toLowerCase();
   const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, pattern), SKIP, 3000);
   const hits = [];
+  let secrets = 0;
+  const done = (text) => (secrets ? `${text}\n(${secrets} file(s) that may hold secrets were not searched)` : text);
   for (const uri of uris) {
     let content;
     try {
-      if ((await vscode.workspace.fs.stat(uri)).size > 1000000) continue;
-      content = await readText(uri);
+      const { size, type } = await vscode.workspace.fs.stat(uri);
+      if (isSecret(uri.fsPath) || (type & vscode.FileType.SymbolicLink && isSecret(realRelative(root.fsPath, uri.fsPath)))) {
+        secrets++;
+        continue;
+      }
+      if (size > 1000000) continue;
+      const open = openDocument(uri);
+      content = open ? open.getText() : new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
     } catch {
       continue;
     }
@@ -704,14 +760,14 @@ async function search(root, text, pattern) {
     for (let i = 0; i < lines.length; i++) {
       if (!lines[i].toLowerCase().includes(needle)) continue;
       hits.push(`${relative(root, uri)}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-      if (hits.length >= 100) return `${hits.join("\n")}\n… (first 100 hits)`;
+      if (hits.length >= 100) return done(`${hits.join("\n")}\n… (first 100 hits)`);
     }
   }
-  return hits.length ? hits.join("\n") : `No matches for "${text}"`;
+  return done(hits.length ? hits.join("\n") : `No matches for "${text}"`);
 }
 
 function diagnostics(root, rel) {
-  const entries = rel ? [[inside(root, rel), vscode.languages.getDiagnostics(inside(root, rel))]] : vscode.languages.getDiagnostics();
+  const entries = rel ? [[fileUri(root, rel), vscode.languages.getDiagnostics(fileUri(root, rel))]] : vscode.languages.getDiagnostics();
   const lines = [];
   for (const [uri, list] of entries) {
     if (uri.scheme !== "file" || relative(root, uri).startsWith("..")) continue;
@@ -748,13 +804,16 @@ function closeDiff(proposed) {
 // helpers
 // ---------------------------------------------------------------------------
 
-// What the user is looking at: sent with every message.
+// The system commands run on and what the user is looking at: sent with every message.
 function editorContext() {
+  const parts = [systemLine()];
   const editor = vscode.window.activeTextEditor;
-  if (!editor || editor.document.uri.scheme !== "file") return "";
+  if (!editor || editor.document.uri.scheme !== "file") return parts[0];
   const doc = editor.document;
-  const parts = [`Open file: ${vscode.workspace.asRelativePath(doc.uri, false)} (${doc.languageId}), cursor on line ${editor.selection.active.line + 1}`];
-  if (!editor.selection.isEmpty) {
+  parts.push(`Open file: ${vscode.workspace.asRelativePath(doc.uri, false)} (${doc.languageId}), cursor on line ${editor.selection.active.line + 1}`);
+  if (!editor.selection.isEmpty && isSecret(doc.uri.fsPath)) {
+    parts.push("The selected text was not sent: this file may hold secrets");
+  } else if (!editor.selection.isEmpty) {
     const { start, end } = editor.selection;
     parts.push(`Selected text (lines ${start.line + 1}-${end.line + 1}):\n${doc.getText(editor.selection).slice(0, 12000)}`);
   }
@@ -779,28 +838,6 @@ function toolLabel(name, args) {
   return `${LABELS[name] || name} ${target}`.trim();
 }
 
-// The changed lines with 2 lines of context: [[" " | "+" | "-", line], ...] for the chat's diff card.
-function diffLines(before, after) {
-  const a = before ? before.split(/\r?\n/) : [];
-  const b = after.split(/\r?\n/);
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA--;
-    endB--;
-  }
-  const from = Math.max(0, start - 2);
-  const lines = [
-    ...a.slice(from, start).map((l) => [" ", l]),
-    ...a.slice(start, endA).map((l) => ["-", l]),
-    ...b.slice(start, endB).map((l) => ["+", l]),
-    ...b.slice(endB, endB + 2).map((l) => [" ", l]),
-  ];
-  return lines.length > 300 ? [...lines.slice(0, 300), [" ", `… ${lines.length - 300} more lines`]] : lines;
-}
-
 // "5 min ago" for the history list.
 function ago(iso) {
   const seconds = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -812,36 +849,10 @@ function ago(iso) {
   return new Date(iso).toLocaleDateString();
 }
 
-function tail(text, size) {
-  return text.length > size ? `… (start cut)\n${text.slice(-size)}` : text;
-}
-
 // Stop a command and what it started (on Windows the shell's children too, e.g. docker).
 function killTree(child) {
   if (process.platform === "win32" && child.pid) cp.exec(`taskkill /pid ${child.pid} /T /F`, () => {});
   else child.kill();
-}
-
-function occurrences(text, part) {
-  return text.split(part).length - 1;
-}
-
-function diffStat(before, after) {
-  const a = before ? before.split(/\r?\n/) : [];
-  const b = after.split(/\r?\n/);
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA--;
-    endB--;
-  }
-  return `+${endB - start} −${endA - start} lines`;
-}
-
-function cut(text) {
-  return text.length > MAX_RESULT ? `${text.slice(0, MAX_RESULT)}\n… (${text.length - MAX_RESULT} more characters)` : text;
 }
 
 module.exports = { activate, deactivate };

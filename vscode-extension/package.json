@@ -12,6 +12,12 @@
     "Other"
   ],
   "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "SecondMe reads and changes files and runs commands in the folder, so it only works in folders you trust."
+    }
+  },
   "activationEvents": [],
   "contributes": {
     "viewsContainers": {
@@ -128,11 +134,13 @@
         "secondme.server": {
           "type": "string",
           "default": "",
-          "description": "SecondMe server URL, e.g. http://127.0.0.1:8765. Empty = the server in ~/.secondme/client.json (secondme-client login), else http://127.0.0.1:8765."
+          "scope": "machine",
+          "description": "SecondMe server URL, e.g. http://127.0.0.1:8765. Your access token is sent there, so a project's own settings can't change it. Empty = the server in ~/.secondme/client.json (secondme-client login), else http://127.0.0.1:8765."
         },
         "secondme.workspace": {
           "type": "string",
           "default": "",
+          "scope": "machine",
           "description": "SecondMe workspace id. Empty = the one in ~/.secondme/client.json, else your personal workspace."
         },
         "secondme.commandTimeoutSeconds": {

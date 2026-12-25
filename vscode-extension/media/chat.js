@@ -146,7 +146,7 @@ function welcome() {
 }
 
 function approvalCard(message) {
-  const [yes, no] = { command: ["Run", "Don't run"], delete: ["Delete", "Keep"], rename: ["Rename", "Don't rename"], image: ["Save", "Discard"] }[message.kind]
+  const [yes, no] = { command: ["Run", "Don't run"], delete: ["Delete", "Keep"], rename: ["Rename", "Don't rename"], image: ["Save", "Discard"], read: ["Allow", "Don't read"] }[message.kind]
     || ["Accept", "Reject"];
   const card = document.createElement("div");
   card.className = "approval";
@@ -319,6 +319,14 @@ window.addEventListener("message", ({ data: message }) => {
   } else if (message.type === "joined") {
     const el = log.querySelector(`.msg.user[data-id="${CSS.escape(message.id)}"] .queued`);
     if (el) el.textContent = "✓ Added to the running task";
+  } else if (message.type === "sent") { // waited for the task before it: now its answer comes
+    log.querySelector(`.msg.user[data-id="${CSS.escape(message.id)}"] .queued`)?.remove();
+    bot = null;
+  } else if (message.type === "dropped") {
+    for (const id of message.ids) {
+      const el = log.querySelector(`.msg.user[data-id="${CSS.escape(id)}"] .queued`);
+      if (el) el.textContent = "Not sent: SecondMe was stopped";
+    }
   } else if (message.type === "diff") {
     diffCard(message);
   } else if (message.type === "command") {
