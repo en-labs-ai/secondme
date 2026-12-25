@@ -37,6 +37,9 @@ class Server {
   constructor() {
     this.requests = [];
     this.results = new Map();
+    this.chats = []; // the saved chats: { id, title, project, updated_at, items }
+    this.password = "right"; // of the only account
+    this.revoked = [];
     this.takesMessages = true; // POST .../messages: false = 409
     this.http = http.createServer((req, res) => this.handle(req, res));
   }
@@ -50,6 +53,26 @@ class Server {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
+    const json = (data, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(status === 200 ? { data } : { detail: data }));
+    };
+    const known = ["Bearer test", "Bearer made"].includes(req.headers.authorization);
+    if (req.url === "/health") return res.writeHead(200).end('{"service":"SecondMe"}');
+    if (req.url === "/api/v1/auth/status") return json({ has_users: true });
+    if (req.url === "/api/v1/auth/login") return body.password === this.password ? json({ token: "session" }) : json("Wrong e-mail or password", 401);
+    if (req.url === "/api/v1/auth/tokens") return req.headers.authorization === "Bearer session" ? json({ token: "made", id: "tok1" }) : json("no", 401);
+    if (req.url.startsWith("/api/v1/auth/tokens/")) { this.revoked.push(req.url.split("/").pop()); return json({}); }
+    if (!known) return json("Not signed in", 401);
+    if (req.url === "/api/v1/auth/me") return json({ user: { email: "me@example.com" } });
+    if (req.url === "/api/v1/code/models") return json([{ id: "m1", name: "Qwen", model: "qwen3", default: true }]);
+    if (req.url === "/api/v1/code/conversations") return json(this.chats);
+    const saved = req.url.match(/\/code\/conversations\/([^/]+)$/);
+    if (saved && req.method === "DELETE") { this.chats = this.chats.filter((c) => c.id !== saved[1]); return json({}); }
+    if (saved) {
+      const chat = this.chats.find((c) => c.id === saved[1]);
+      return chat ? json({ context_tokens: 500, ...chat }) : json("No such chat", 404);
+    }
     const result = req.url.match(/\/code\/tool-results\/(.+)$/);
     if (result) {
       this.results.get(result[1])(body);
@@ -80,8 +103,9 @@ class Server {
 
 const tests = {
   async "the real chat panel loads and reports ready"({ chat, posts }) {
-    await until(() => posts.some((m) => m.type === "settings"), "the panel's script to start");
-    assert.ok(chat.view);
+    await until(() => chat.loaded && posts.some((m) => m.type === "models"), "the panel's script to start");
+    assert.equal(posts.find((m) => m.type === "connection").state, "ok");
+    assert.equal(posts.find((m) => m.type === "models").models[0].name, "Qwen");
   },
 
   async "an edit keeps what the person typed while the question was open"({ run, approve }) {
@@ -274,6 +298,168 @@ const tests = {
     assert.deepEqual(answer.files, ["deep/er/page.js"]);
   },
 
+  async "several edits of one file come as one change"({ run, approve, posts }) {
+    put("m.py", "a = 1\r\nb = 2\r\nc = 3\r\n");
+    const edits = [{ old_text: "a = 1", new_text: "a = 10" }, { old_text: "c = 3\n", new_text: "c = 30\nd = 4\n" }];
+    const { results } = await run("ask", ({ tool }) => tool("multi_edit", { path: "m.py", edits }), () => approve("edit", true));
+    assert.equal(results[0].is_error, false, results[0].result);
+    assert.equal(text("m.py"), "a = 10\r\nb = 2\r\nc = 30\r\nd = 4\r\n");
+    assert.equal(posts.filter((m) => m.type === "diff").length, 1);
+    const none = await run("auto", ({ tool }) => tool("multi_edit", { path: "m.py", edits: [{ old_text: "b = 2", new_text: "b = 9" }, { old_text: "nope", new_text: "x" }] }));
+    assert.ok(none.results[0].is_error);
+    assert.match(text("m.py"), /b = 2/); // all or nothing
+  },
+
+  async "yes to one edit can mean yes to the next ones"({ chat, run, approve }) {
+    put("y.py", "a = 1\n");
+    const { results } = await run("ask", async ({ tool }) => [await tool("edit_file", { path: "y.py", old_text: "1", new_text: "2" }),
+      await tool("edit_file", { path: "y.py", old_text: "2", new_text: "3" })], () => approve("edit", { ok: true, always: true })); // asks once: would hang here
+    assert.ok(results.every((r) => !r.is_error));
+    assert.equal(text("y.py"), "a = 3\n");
+    assert.equal(chat.mode, "acceptEdits");
+    chat.saveSettings({ mode: "ask" });
+  },
+
+  async "the check mark above a diff accepts the change"({ run }) {
+    put("v.py", "a = 1\n");
+    const shown = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t.input instanceof vscode.TabInputTextDiff);
+    const { results } = await run("ask", ({ tool }) => tool("edit_file", { path: "v.py", old_text: "1", new_text: "2" }), async () => {
+      const diff = await until(shown, "the diff");
+      await vscode.commands.executeCommand("secondme.acceptChange", diff.input.modified);
+    });
+    assert.equal(results[0].is_error, false, results[0].result);
+    assert.equal(text("v.py"), "a = 2\n");
+    await until(() => !shown(), "the diff to close");
+  },
+
+  async "a question is answered by the person"({ chat, posts, run }) {
+    const ask = ({ tool }) => tool("ask_user", { question: "Which database?", options: [{ label: "SQLite" }, { label: "Postgres" }], multiple: false });
+    const answer = (more) => async () => {
+      const card = await until(() => posts.find((m) => m.type === "question"), "the question");
+      assert.equal(chat.state, "asking");
+      await chat.onMessage({ type: "decide", id: card.id, ...more });
+    };
+    assert.equal((await run("auto", ask, answer({ ok: true, picked: ["SQLite"], other: "" }))).results[0].result, "The user picked: SQLite");
+    assert.match((await run("auto", ask, answer({ ok: false }))).results[0].result, /decide yourself/);
+  },
+
+  async "searches follow .gitignore and take patterns"({ run }) {
+    put(".gitignore", "generated/\n");
+    put("generated/x.py", "needle_1\n");
+    put("find/a.py", "before\nneedle_22\nafter\n");
+    const { results } = await run("auto", async ({ tool }) => [await tool("search", { text: "needle_\\d+", regex: true, context_lines: 1 }),
+      await tool("search", { text: "needle_", include_ignored: true }), await tool("list_files", { pattern: "**/*.py" })]);
+    assert.equal(results[0].result.split("\n(")[0], "find/a.py:1- before\nfind/a.py:2: needle_22\nfind/a.py:3- after");
+    assert.match(results[1].result, /generated\/x\.py:1/);
+    assert.ok(results[2].result.includes("find/a.py") && !results[2].result.includes("generated"));
+  },
+
+  async "thinking, to-dos and steps reach the page"({ posts, run }) {
+    await run("auto", async ({ send, tool }) => {
+      const progress = (kind, more) => send({ type: "progress", kind, ...more });
+      progress("thinking_token", { message: "hmm" });
+      progress("token", { message: "maybe" });
+      progress("thought", {});
+      progress("todos", { todos: [{ content: "One", status: "pending" }] });
+      return tool("read_file", { path: "find/a.py" });
+    });
+    assert.deepEqual(posts.filter((m) => ["think", "token", "thought", "todos"].includes(m.type)).map((m) => m.type), ["think", "token", "thought", "todos"]);
+    assert.match(posts.filter((m) => m.type === "step").at(-1).summary, /lines/);
+  },
+
+  async "the selection stays known while the chat has the focus, and can be left out"({ chat, server, run }) {
+    put("sel.py", "one\ntwo\nthree\n");
+    const editor = await vscode.window.showTextDocument(vscode.Uri.file(file("sel.py")));
+    editor.selection = new vscode.Selection(1, 0, 2, 0);
+    await wait(150);
+    await vscode.commands.executeCommand("secondme.openChat");
+    await run("auto", () => "ok");
+    assert.match(server.requests.at(-1).context, /Selected text \(lines 2-\d\):\ntwo/);
+    await chat.onMessage({ type: "withEditor", on: false });
+    await run("auto", () => "ok");
+    assert.ok(!server.requests.at(-1).context.includes("sel.py"));
+    await chat.onMessage({ type: "withEditor", on: true });
+  },
+
+  async "Add to chat names the selected lines"({ posts }) {
+    const editor = await vscode.window.showTextDocument(vscode.Uri.file(file("sel.py")));
+    editor.selection = new vscode.Selection(0, 0, 1, 2);
+    posts.length = 0;
+    await vscode.commands.executeCommand("secondme.addToChat");
+    const { text: added, insert } = await until(() => posts.find((m) => m.type === "prefill"), "the text");
+    assert.deepEqual([added, insert], ["@sel.py:1-2 ", true]);
+  },
+
+  async "a saved chat opens again and goes on"({ app, chat, posts, server, run }) {
+    server.chats = [{ id: "old1", title: "Old chat", project: path.basename(root), updated_at: new Date().toISOString(), items: [
+      { type: "user", text: "hello" }, { type: "step", tool: "read_file", arguments: { path: "a.py" }, state: "ok" }, { type: "answer", text: "hi" }] }];
+    const [item] = await app.sessions.getChildren();
+    assert.equal(app.sessions.getTreeItem(item).label, "Old chat");
+    posts.length = 0;
+    await vscode.commands.executeCommand("secondme.openSaved", item);
+    await until(() => posts.some((m) => m.type === "opened"), "the chat");
+    assert.deepEqual(posts.filter((m) => ["user", "step", "answer"].includes(m.type)).map((m) => m.text || m.target), ["hello", "a.py", "hi"]);
+    assert.equal(app.context.workspaceState.get("secondme.lastChat"), "old1"); // there again after a reload
+    await run("auto", () => "ok");
+    assert.equal(server.requests.at(-1).conversation_id, "old1");
+    chat.newChat();
+    assert.equal(app.context.workspaceState.get("secondme.lastChat"), undefined);
+  },
+
+  async "chats in tabs work next to each other"({ app, chat, server }) {
+    server.agent = () => new Promise(() => {}); // the side bar's chat stays busy
+    chat.send("long task", [], "auto");
+    await until(() => chat.run, "the first chat");
+    const known = server.requests.length;
+    await vscode.commands.executeCommand("secondme.openTab");
+    const [tab] = app.tabs.keys();
+    await until(() => tab.loaded, "the tab's page");
+    const posts = [];
+    const post = tab.post.bind(tab);
+    tab.post = (message) => { posts.push(message); post(message); };
+    await until(() => server.requests.length > known, "the first request");
+    server.agent = () => "from the tab";
+    await tab.send("quick question", [], "auto");
+    assert.ok(posts.some((m) => m.type === "answer" && m.text === "from the tab"));
+    assert.ok(chat.run && chat.conversationId !== tab.conversationId);
+    assert.equal(app.tabs.get(tab).title, "quick question");
+    chat.stop();
+    app.tabs.get(tab).dispose();
+    await until(() => !app.tabs.size, "the tab to close");
+  },
+
+  async "signing in keeps a token of its own, signing out gives it back"({ app, chat, posts, server }) {
+    const { SECONDME_TOKEN: token } = process.env;
+    delete process.env.SECONDME_TOKEN;
+    try {
+      const { server: url } = await app.connection.get();
+      await chat.showConnection();
+      assert.equal(posts.filter((m) => m.type === "connection").at(-1).state, "signin");
+      await chat.onMessage({ type: "connect", action: "signin", server: url, email: "me@example.com", password: "wrong" });
+      await until(() => posts.some((m) => m.type === "connectError" && /Wrong e-mail/.test(m.text)), "the refusal");
+      posts.length = 0;
+      await chat.onMessage({ type: "connect", action: "signin", server: url, email: "me@example.com", password: "right" });
+      await until(() => posts.some((m) => m.type === "connection" && m.state === "ok"), "the connection");
+      assert.equal((await app.connection.get()).headers.Authorization, "Bearer made");
+      assert.ok(!(await app.context.secrets.get("secondme.login")).includes("right"));
+      await vscode.commands.executeCommand("secondme.signOut");
+      assert.deepEqual(server.revoked, ["tok1"]);
+      assert.equal((await app.connection.check()).state, "signin");
+    } finally {
+      process.env.SECONDME_TOKEN = token;
+    }
+  },
+
+  async "an error in the code can be handed over"() {
+    const collection = vscode.languages.createDiagnosticCollection("test");
+    const uri = vscode.Uri.file(file("sel.py"));
+    collection.set(uri, [new vscode.Diagnostic(new vscode.Range(1, 0, 1, 3), "two is not defined")]);
+    const actions = await vscode.commands.executeCommand("vscode.executeCodeActionProvider", uri, new vscode.Range(1, 0, 1, 1));
+    const fix = actions.find((a) => a.title === "Fix with SecondMe");
+    assert.deepEqual(fix.command.arguments, ["Fix this problem:\nsel.py:2: two is not defined"]);
+    collection.dispose();
+  },
+
   async "a project can't redirect the server or the token"() {
     const scope = (key) => vscode.extensions.getExtension("secondme.secondme-code").packageJSON.contributes.configuration.properties[key].scope;
     assert.equal(scope("secondme.server"), "machine");
@@ -287,7 +473,7 @@ async function run() {
   const server = new Server();
   process.env.SECONDME_SERVER = await server.start();
   process.env.SECONDME_TOKEN = "test";
-  const { chat } = await vscode.extensions.getExtension("secondme.secondme-code").activate();
+  const { app, chat } = await vscode.extensions.getExtension("secondme.secondme-code").activate();
   const posts = [];
   const post = chat.post.bind(chat);
   chat.post = (message) => { posts.push(message); post(message); };
@@ -322,7 +508,7 @@ async function run() {
   for (const [name, test] of Object.entries(tests)) {
     try {
       if (chat.run) chat.stop(true);
-      await Promise.race([test({ chat, posts, server, run: runTask, approve }), wait(20000).then(() => { throw new Error("took longer than 20 s"); })]);
+      await Promise.race([test({ app, chat, posts, server, run: runTask, approve }), wait(20000).then(() => { throw new Error("took longer than 20 s"); })]);
       lines.push(`ok   ${name}`);
     } catch (error) {
       failed++;

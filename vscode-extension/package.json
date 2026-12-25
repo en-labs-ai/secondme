@@ -2,14 +2,16 @@
   "name": "secondme-code",
   "displayName": "SecondMe Code",
   "description": "A coding assistant powered by your SecondMe: it reads, edits and tests your project, using your memory and saved knowledge.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "secondme",
   "license": "UNLICENSED",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.106.0"
   },
   "categories": [
-    "Other"
+    "AI",
+    "Chat",
+    "Programming Languages"
   ],
   "main": "./extension.js",
   "capabilities": {
@@ -18,7 +20,10 @@
       "description": "SecondMe reads and changes files and runs commands in the folder, so it only works in folders you trust."
     }
   },
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished",
+    "onWebviewPanel:secondme.chatTab"
+  ],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -27,108 +32,265 @@
           "title": "SecondMe",
           "icon": "media/icon.svg"
         }
+      ],
+      "secondarySidebar": [
+        {
+          "id": "secondme-chat",
+          "title": "SecondMe",
+          "icon": "media/icon.svg"
+        }
       ]
     },
     "views": {
       "secondme": [
         {
+          "id": "secondme.sessions",
+          "name": "Chats",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "secondme-chat": [
+        {
           "type": "webview",
           "id": "secondme.chat",
-          "name": "Code"
+          "name": "SecondMe",
+          "icon": "media/icon.svg"
         }
       ]
     },
     "commands": [
       {
         "command": "secondme.openChat",
-        "title": "SecondMe: Open Chat",
+        "title": "Open Chat",
+        "category": "SecondMe",
         "icon": {
           "light": "media/icon-light.svg",
           "dark": "media/icon-dark.svg"
         }
       },
       {
+        "command": "secondme.openTab",
+        "title": "Open Chat in New Tab",
+        "category": "SecondMe",
+        "icon": "$(link-external)"
+      },
+      {
         "command": "secondme.newChat",
-        "title": "SecondMe: New Chat",
+        "title": "New Chat",
+        "category": "SecondMe",
         "icon": "$(add)"
       },
       {
         "command": "secondme.history",
-        "title": "SecondMe: Chat History",
+        "title": "Chat History",
+        "category": "SecondMe",
         "icon": "$(history)"
+      },
+      {
+        "command": "secondme.blur",
+        "title": "Back to the Editor",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.addToChat",
+        "title": "Add to SecondMe Chat",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.askAboutSelection",
+        "title": "Ask SecondMe About Selection",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.acceptChange",
+        "title": "Accept This Change",
+        "category": "SecondMe",
+        "icon": "$(check)"
+      },
+      {
+        "command": "secondme.rejectChange",
+        "title": "Reject This Change",
+        "category": "SecondMe",
+        "icon": "$(close)"
+      },
+      {
+        "command": "secondme.openSaved",
+        "title": "Open",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.deleteSaved",
+        "title": "Delete Chat",
+        "category": "SecondMe",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "secondme.refreshSessions",
+        "title": "Refresh",
+        "category": "SecondMe",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "secondme.signIn",
+        "title": "Sign In",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.signOut",
+        "title": "Sign Out",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.setToken",
+        "title": "Set Access Token",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.openApp",
+        "title": "Open SecondMe in the Browser",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.allowedCommands",
+        "title": "Allowed Commands",
+        "category": "SecondMe"
+      },
+      {
+        "command": "secondme.showLogs",
+        "title": "Show Command Log",
+        "category": "SecondMe"
       },
       {
         "command": "secondme.closeChatSidebar",
         "title": "Close",
+        "category": "SecondMe",
         "icon": "$(close)"
-      },
-      {
-        "command": "secondme.closeChatAuxiliaryBar",
-        "title": "Close",
-        "icon": "$(close)"
-      },
-      {
-        "command": "secondme.closeChatPanel",
-        "title": "Close",
-        "icon": "$(close)"
-      },
-      {
-        "command": "secondme.setToken",
-        "title": "SecondMe: Set Access Token"
-      },
-      {
-        "command": "secondme.askAboutSelection",
-        "title": "SecondMe: Ask About Selection"
-      },
-      {
-        "command": "secondme.allowedCommands",
-        "title": "SecondMe: Allowed Commands"
       }
     ],
     "menus": {
       "view/title": [
-        {
-          "command": "secondme.history",
-          "when": "view == secondme.chat",
-          "group": "navigation@0"
-        },
         {
           "command": "secondme.newChat",
           "when": "view == secondme.chat",
           "group": "navigation@1"
         },
         {
+          "command": "secondme.history",
+          "when": "view == secondme.chat",
+          "group": "navigation@2"
+        },
+        {
+          "command": "secondme.openTab",
+          "when": "view == secondme.chat",
+          "group": "navigation@3"
+        },
+        {
           "command": "secondme.closeChatSidebar",
-          "when": "view == secondme.chat && activeViewlet == workbench.view.extension.secondme",
+          "when": "view == secondme.chat && activeViewlet == workbench.view.extension.secondme-chat",
           "group": "navigation@9"
         },
         {
-          "command": "secondme.closeChatAuxiliaryBar",
-          "when": "view == secondme.chat && activeAuxiliary == workbench.view.extension.secondme",
-          "group": "navigation@9"
+          "command": "secondme.allowedCommands",
+          "when": "view == secondme.chat",
+          "group": "1_settings@1"
         },
         {
-          "command": "secondme.closeChatPanel",
-          "when": "view == secondme.chat && activePanel == workbench.view.extension.secondme",
-          "group": "navigation@9"
+          "command": "secondme.openApp",
+          "when": "view == secondme.chat",
+          "group": "1_settings@2"
+        },
+        {
+          "command": "secondme.showLogs",
+          "when": "view == secondme.chat",
+          "group": "1_settings@3"
+        },
+        {
+          "command": "secondme.signOut",
+          "when": "view == secondme.chat",
+          "group": "2_account"
+        },
+        {
+          "command": "secondme.newChat",
+          "when": "view == secondme.sessions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "secondme.refreshSessions",
+          "when": "view == secondme.sessions",
+          "group": "navigation@2"
         }
       ],
-      "commandPalette": [
-        { "command": "secondme.closeChatSidebar", "when": "false" },
-        { "command": "secondme.closeChatAuxiliaryBar", "when": "false" },
-        { "command": "secondme.closeChatPanel", "when": "false" }
-      ],
-      "editor/context": [
+      "view/item/context": [
         {
-          "command": "secondme.askAboutSelection",
-          "when": "editorHasSelection",
-          "group": "secondme"
+          "command": "secondme.deleteSaved",
+          "when": "view == secondme.sessions && viewItem == chat",
+          "group": "inline"
         }
       ],
       "editor/title": [
         {
+          "command": "secondme.acceptChange",
+          "when": "resourceScheme == secondme-proposed",
+          "group": "navigation@1"
+        },
+        {
+          "command": "secondme.rejectChange",
+          "when": "resourceScheme == secondme-proposed",
+          "group": "navigation@2"
+        },
+        {
           "command": "secondme.openChat",
+          "when": "!(resourceScheme == secondme-proposed)",
           "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "secondme.addToChat",
+          "when": "resourceScheme == file",
+          "group": "secondme@1"
+        },
+        {
+          "command": "secondme.askAboutSelection",
+          "when": "resourceScheme == file && editorHasSelection",
+          "group": "secondme@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "secondme.addToChat",
+          "when": "resourceScheme == file",
+          "group": "5_cutcopypaste@99"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "secondme.acceptChange",
+          "when": "false"
+        },
+        {
+          "command": "secondme.rejectChange",
+          "when": "false"
+        },
+        {
+          "command": "secondme.openSaved",
+          "when": "false"
+        },
+        {
+          "command": "secondme.deleteSaved",
+          "when": "false"
+        },
+        {
+          "command": "secondme.refreshSessions",
+          "when": "false"
+        },
+        {
+          "command": "secondme.closeChatSidebar",
+          "when": "false"
+        },
+        {
+          "command": "secondme.blur",
+          "when": "false"
         }
       ]
     },
@@ -139,7 +301,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "SecondMe server URL, e.g. http://127.0.0.1:8765. Your access token is sent there, so a project's own settings can't change it. Empty = the server in ~/.secondme/client.json (secondme-client login), else http://127.0.0.1:8765."
+          "description": "SecondMe server URL, e.g. http://127.0.0.1:8765. Your access token is sent there, so a project's own settings can't change it. Empty = the server you signed in to, else the SecondMe app on this computer."
         },
         "secondme.workspace": {
           "type": "string",
@@ -151,8 +313,102 @@
           "type": "number",
           "default": 180,
           "description": "How long a command SecondMe runs (tests, builds) may take."
+        },
+        "secondme.openIn": {
+          "type": "string",
+          "enum": [
+            "sidebar",
+            "tab"
+          ],
+          "enumDescriptions": [
+            "In the side bar on the right",
+            "In an editor tab"
+          ],
+          "default": "sidebar",
+          "description": "Where “SecondMe: Open Chat” opens the chat."
         }
       }
-    }
-  }
+    },
+    "viewsWelcome": [
+      {
+        "view": "secondme.sessions",
+        "contents": "Your chats with SecondMe about code appear here.\n[Open SecondMe](command:secondme.openChat)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "secondme.openChat",
+        "key": "alt+m",
+        "mac": "cmd+alt+m",
+        "when": "!(focusedView == secondme.chat || activeWebviewPanelId == secondme.chatTab)"
+      },
+      {
+        "command": "secondme.blur",
+        "key": "alt+m",
+        "mac": "cmd+alt+m",
+        "when": "focusedView == secondme.chat || activeWebviewPanelId == secondme.chatTab"
+      },
+      {
+        "command": "secondme.openTab",
+        "key": "shift+alt+m",
+        "mac": "shift+cmd+alt+m"
+      },
+      {
+        "command": "secondme.addToChat",
+        "key": "alt+j",
+        "mac": "cmd+alt+j",
+        "when": "editorTextFocus"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get started with SecondMe",
+        "description": "Your SecondMe as a coding assistant in VS Code.",
+        "steps": [
+          {
+            "id": "connect",
+            "title": "Connect to your SecondMe",
+            "description": "Open the chat and sign in with your SecondMe account.\n[Open the chat](command:secondme.openChat)",
+            "media": {
+              "image": "media/logo.png",
+              "altText": "SecondMe"
+            },
+            "completionEvents": [
+              "onCommand:secondme.openChat"
+            ]
+          },
+          {
+            "id": "context",
+            "title": "Show it your code",
+            "description": "SecondMe sees the open file and what you select. Type @ to name a file, or press Alt+J (Cmd+Alt+J on a Mac) to add the selected lines.\n[Add the selection](command:secondme.addToChat)",
+            "media": {
+              "image": "media/logo.png",
+              "altText": "SecondMe"
+            },
+            "completionEvents": [
+              "onCommand:secondme.addToChat"
+            ]
+          },
+          {
+            "id": "modes",
+            "title": "Decide how much it may do",
+            "description": "Shift+Tab in the chat switches between asking before every edit, editing automatically, planning first, and working without questions. Every message's changes can be undone.",
+            "media": {
+              "image": "media/logo.png",
+              "altText": "SecondMe"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "keywords": [
+    "secondme",
+    "ai",
+    "agent",
+    "assistant",
+    "chat"
+  ],
+  "icon": "media/logo.png"
 }
