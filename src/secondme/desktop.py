@@ -18,6 +18,7 @@ Claude Code, VS Code and other assistants keep their memory. Stop it in Settings
 from __future__ import annotations
 
 import argparse
+import html
 import os
 import sys
 import threading
@@ -159,10 +160,19 @@ def _attach_or_start(port: int):
     return port, server, thread
 
 
+def _unreachable_page(url: str) -> str:
+    url = html.escape(url)
+    return f"""<body style="font:16px system-ui;background:#0d0e12;color:#eee;display:grid;place-content:center;height:90vh">
+<h2>Can't reach {url}</h2><p>Your data is on this server. Check your network or VPN, then try again.</p>
+<p><a href="{url}/" style="color:#c6f135">Try again</a></p>
+<p style="color:#999">To use this computer's own data: right-click SecondMe's tray icon and switch off "Use the shared server".</p>"""
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     from secondme.infrastructure.config.settings import settings
     from secondme.infrastructure.services import background
+    from secondme.infrastructure.services.host_runner import shared_server
 
     parser = argparse.ArgumentParser(prog="secondme", description="SecondMe — your personal AI second brain")
     parser.add_argument("--browser", action="store_true", help="open in the default browser instead of a native window")
@@ -184,7 +194,10 @@ def main(argv: list[str] | None = None) -> int:
             server, thread = _start_server(port)
     else:
         port, server, thread = _attach_or_start(port)
-    url = f"http://127.0.0.1:{port}/"
+    # The local server keeps running for a shared one too: it has the tray icon and runs the worker agents.
+    shared = "" if args.headless else shared_server(settings.home_dir)
+    url = f"{shared or f'http://127.0.0.1:{port}'}/"
+    page = {"html": _unreachable_page(shared)} if shared and not background.is_running(shared, timeout=8) else {"url": url}
 
     use_browser = args.browser
     if not use_browser and not args.headless:
@@ -193,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
 
             _windows_app_id()
             # text_select: pywebview disables text selection by default — users must be able to copy answers
-            window = webview.create_window("SecondMe", url, width=1320, height=860, min_size=(820, 560), text_select=True)
+            window = webview.create_window("SecondMe", **page, width=1320, height=860, min_size=(820, 560), text_select=True)
             window.events.shown += lambda: _windows_window_icon("SecondMe")
             # Keep the window's browser cache with the rest of SecondMe's data.
             webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(WINDOW_ICON))

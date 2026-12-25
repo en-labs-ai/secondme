@@ -8,3 +8,4 @@ class ConnectHostRunnerDTO(BaseModel):
     email: str = Field(default="", max_length=320)
     password: str = Field(default="", max_length=500)
     token: str = Field(default="", max_length=500)  # instead of email + password: an access token
+    use_data: bool = False  # the window, Claude Code and VS Code use the server's data instead of this computer's

@@ -1746,11 +1746,11 @@ async function renderHostRunner(el) {
   try { r = await api("/host-runner"); } catch { el.innerHTML = ""; return; }
   if (!r.available) { el.innerHTML = ""; return; }
   const STATES = { online: "Running", connecting: "Connecting…", error: "Can't reach the server", off: "Not connected" };
-  el.innerHTML = `<section class="card" style="margin-bottom:16px"><div class="card-head"><h2>Shared server workers</h2>
+  el.innerHTML = `<section class="card" style="margin-bottom:16px"><div class="card-head"><h2>Shared server</h2>
       <span class="status-line"><span class="dot ${r.state === "online" ? "on" : ""}"></span>${STATES[r.state] || r.state}</span></div>
     <div class="card-body stack">
-      <p class="muted">Does your team use a shared SecondMe server? Sign in here once: this app then runs its worker agents
-        (coder, Claude Code, git) on this computer in the background — whenever SecondMe runs, also after a restart. No command needed.</p>
+      <p class="muted">Is there a central SecondMe server? Sign in here once. This app can then use the server's data, and runs its
+        worker agents (coder, Claude Code, git) on this computer in the background, also after a restart.</p>
       ${r.connected ? `<div><b>${esc(r.server)}</b><div class="muted small">This computer: ${esc(r.name)}</div>
           ${r.error ? `<div class="small" style="color:var(--err)">${esc(r.error)}</div>` : ""}</div>
         <div class="row"><button class="btn" id="runner-off">Disconnect</button></div>`
@@ -1759,12 +1759,15 @@ async function renderHostRunner(el) {
           ${field("Email", `<input name="email" type="email" autocomplete="username">`)}
           ${field("Password", `<input name="password" type="password" autocomplete="current-password">`, "or paste an access token below")}
           ${field("Access token", `<input name="token" type="password" autocomplete="off" spellcheck="false">`, "optional")}
+          <label class="chk"><input type="checkbox" name="use_data" checked> Use the server's data in this app, Claude Code and VS Code.
+            This computer's own data stays here; switch back in the tray icon's menu.</label>
           <div class="row"><button class="btn primary">Connect</button></div></form>`}
     </div></section>`;
   const form = $("#runner-form");
   if (form) form.onsubmit = (e) => { e.preventDefault(); busy(form.querySelector("button"), async () => {
-    const f = Object.fromEntries(new FormData(form));
-    await api("/host-runner", { method: "POST", body: f });
+    const f = { ...Object.fromEntries(new FormData(form)), use_data: form.use_data.checked };
+    const now = await api("/host-runner", { method: "POST", body: f });
+    if (now.use_data) { location.href = now.server; return; }  // the window goes on there
     toast("Connected: this computer now runs the server's worker agents");
     renderHostRunner(el);
   }); };

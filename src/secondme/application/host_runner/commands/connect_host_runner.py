@@ -16,6 +16,7 @@ class ConnectHostRunnerCommand(Command):
     email: str = ""
     password: str = ""
     token: str = ""
+    use_data: bool = False
 
 
 class ConnectHostRunnerHandler:
@@ -26,6 +27,7 @@ class ConnectHostRunnerHandler:
         if not command.token and not (command.email and command.password):
             raise BusinessException("Enter your email and password, or an access token")
         try:
-            return await self._host_runner.connect(command.server, command.email, command.password, command.token)
+            return await self._host_runner.connect(command.server, command.email, command.password, command.token,
+                                                   command.use_data)
         except ValueError as exc:
             raise BusinessException(str(exc)) from exc

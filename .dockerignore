@@ -9,3 +9,8 @@ tests/
 packaging/
 *.db
 .env
+helm/
+*.tgz
+.env.*
+!.env.server.example
+vscode-extension/

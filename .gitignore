@@ -14,3 +14,8 @@ downloads/
 *.db
 *.sqlite3
 *.vsix
+
+# Helm chart: values.yaml holds live passwords and the secret key
+helm/
+*.tgz
+values-secrets.local.yaml

@@ -3,6 +3,9 @@
 Sign in once (Settings > Shared server). From then on the runner starts with SecondMe, also at login when
 "Start at login" is on, so `secondme-client runner` is never needed. The connection is kept in
 <home>/runner.json. Someone who already ran `secondme-client login` to a shared server is served too.
+
+"use_data" in runner.json: this computer works with the shared server's data instead of its own. The window
+opens the server, and client.json points Claude Code, the hooks and VS Code to it.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import httpx
 from loguru import logger
 
 from secondme.application.common.interfaces import IHostRunner
+from secondme.infrastructure.services.tls import system_context
 
 
 class HostRunner(IHostRunner):
@@ -51,9 +55,11 @@ class HostRunner(IHostRunner):
         config = self.config() if self._available else None
         return {"available": self._available, "connected": config is not None,
                 "server": (config or {}).get("server", ""), "name": (config or {}).get("name", ""),
+                "use_data": bool(shared_server(self._home)) if self._available else False,
                 "state": self._state if config else "off", "error": self._error if config else ""}
 
-    async def connect(self, server: str, email: str = "", password: str = "", token: str = "") -> dict:
+    async def connect(self, server: str, email: str = "", password: str = "", token: str = "",
+                      use_data: bool = False) -> dict:
         if not self._available:
             raise ValueError("A shared server runs no worker agents itself")
         server = server.strip().rstrip("/")
@@ -61,7 +67,8 @@ class HostRunner(IHostRunner):
             raise ValueError("The server address starts with http:// or https://")
         if self._is_local(server):
             raise ValueError("That is this SecondMe: its worker agents already run on this computer")
-        async with httpx.AsyncClient(base_url=server, timeout=30, transport=self._transport) as http:
+        # The system's certificates: a company server often has one from the company's own CA.
+        async with httpx.AsyncClient(base_url=server, timeout=30, transport=self._transport, verify=system_context()) as http:
             try:
                 if not token:
                     login = await http.post("/api/v1/auth/login", json={"email": email, "password": password})
@@ -78,13 +85,16 @@ class HostRunner(IHostRunner):
                 raise ValueError(f"Can't reach {server}: {exc}") from exc
         if me.status_code != 200:
             raise ValueError(f"The server refused the token: {_message(me)}")
+        use_shared_data(self._home, False)  # another server before this one: its sign-in goes first
         _write(self._file, {"server": server, "token": token, "name": platform.node()})
+        use_shared_data(self._home, use_data)
         self.stop()
         self.start()
         return self.status()
 
     def disconnect(self) -> dict:
         self.stop()
+        use_shared_data(self._home, False)
         _write(self._file, {"disabled": True})  # also keeps a `secondme-client login` from starting it again
         return self.status()
 
@@ -121,6 +131,33 @@ class HostRunner(IHostRunner):
     def _is_local(self, server: str) -> bool:
         url = urlparse(server)
         return url.hostname in ("127.0.0.1", "localhost", "::1") and (url.port or 80) == self._local_port
+
+
+def shared_server(home: Path) -> str:
+    """The shared server whose data this computer uses; "" = its own data."""
+    saved = _read(home / "runner.json")
+    return saved.get("server", "") if saved.get("use_data") else ""
+
+
+def has_shared_server(home: Path) -> bool:
+    return bool(_read(home / "runner.json").get("server"))
+
+
+def use_shared_data(home: Path, on: bool) -> None:
+    """Switch between the connected shared server's data and this computer's own. Nothing is copied or deleted."""
+    saved = _read(home / "runner.json")
+    if bool(saved.get("use_data")) == on or not saved.get("server"):
+        return
+    _write(home / "runner.json", {**saved, "use_data": on})
+    client, own = home / "client.json", home / "client.own.json"  # own: the sign-in to this computer's SecondMe
+    if on:
+        if client.exists():
+            client.replace(own)
+        _write(client, {"server": saved["server"], "token": saved["token"], "workspace": ""})
+    elif own.exists():
+        own.replace(client)
+    else:
+        client.unlink(missing_ok=True)
 
 
 def _serve(config: dict, stop: threading.Event, on_online: Callable) -> None:
