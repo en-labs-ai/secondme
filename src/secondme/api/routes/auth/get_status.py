@@ -16,6 +16,7 @@ async def get_status(request: Request):
     return success_response(message="Status", data={
         "has_users": await container.identity.has_users(),
         "allow_signup": container.settings.ALLOW_SIGNUP,
+        "email": container.identity.email_options(),  # register / forgotten password through a mailed link
         "deployment": "server" if container.settings.is_server else "local",
         "version": container.settings.APP_VERSION,
         "build": BUILD,  # the window restarts an older background server

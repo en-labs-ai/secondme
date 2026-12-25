@@ -101,6 +101,13 @@ Security: session cookie is HttpOnly + SameSite=Strict with a CSRF header check;
 roles are enforced for every command; the URL fetcher refuses internal addresses on a server (SSRF);
 features that would touch the server's own disk are disabled in `DEPLOYMENT=server`.
 
+### Accounts on a shared server
+
+An admin sets the mail server under **Account > Email server (SMTP)** and tests it there. Then the sign-in page offers
+*Create an account* (only for the email domains entered there) and *Forgot your password?*; both mail a link that works
+once, for 1 hour. New users created without a password get an invitation. The links use `PUBLIC_URL`, so set it.
+Exchange servers that only take NTLM work too. Admins change someone's email or name with *Edit* in the user list.
+
 ### Use a central server's data in the desktop app
 
 **Settings > Shared server**: enter the server's address and sign in, with "Use the server's data" checked. The window,

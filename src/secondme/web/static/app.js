@@ -2627,8 +2627,9 @@ async function route() {
   catch (err) { if (mine === visit) view.innerHTML = `<div class="page">${empty("Something went wrong", esc(err.message))}</div>`; }
   if (mine === visit && !view.contains(document.activeElement)) view.focus({ preventScroll: true });  // the page may have picked a field
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => (mailedToken() ? showAuth() : route()));
 async function boot() {
+  if (mailedToken()) return showAuth();  // a mailed link wins over an open session
   try {
     const me = await api("/auth/me", { keep: true });
     session.user = me.user; session.workspaces = me.workspaces; session.workspace = me.workspace;
@@ -2649,47 +2650,108 @@ async function boot() {
   startLocation();
 }
 
+/** Sign in, register, forgotten password, and the page behind a mailed link (#/set-password?token=...). */
 async function showAuth() {
-  if ($("#auth")) return;
-  const status = await fetch(API + "/auth/status").then((r) => r.json()).then((j) => j.data).catch(() => ({}));
-  const firstRun = !status.has_users;
-  let mode = firstRun ? "register" : "login";
+  $("#auth")?.remove();
   const el = document.createElement("div");
   el.id = "auth";
   document.body.appendChild(el);
-  const render = () => {
-    const signup = mode === "register";
-    el.innerHTML = `<form class="auth-card card" id="auth-form">
-      <div class="auth-logo">${TILE}</div>
-      <h1>${firstRun ? "Welcome to SecondMe" : signup ? "Create your account" : "Sign in to SecondMe"}</h1>
-      <p class="muted">${firstRun ? "Create the first account — it becomes the administrator." :
-        status.deployment === "server" ? "Your team's shared second brain." : "Your second brain, on this computer."}</p>
-      ${signup ? field("Name", `<input name="name" autocomplete="name">`) : ""}
-      ${field("Email", `<input name="email" type="email" required autocomplete="email" autofocus>`)}
-      ${field("Password", `<input name="password" type="password" required minlength="${signup ? 8 : 1}" autocomplete="${signup ? "new-password" : "current-password"}">`,
-        signup ? "At least 8 characters." : "")}
-      <button class="btn primary auth-submit" type="submit">${signup ? "Create account" : "Sign in"}</button>
-      ${!firstRun && status.allow_signup ? `<button type="button" class="btn ghost" id="auth-switch">${signup ? "I have an account" : "Create an account"}</button>` : ""}
-      ${!firstRun && !status.allow_signup ? `<p class="muted small">No account? Ask your SecondMe admin.</p>` : ""}
-    </form>`;
-    $("#auth-switch")?.addEventListener("click", () => { mode = signup ? "login" : "register"; render(); });
-    $("#auth-form").onsubmit = (e) => {
-      e.preventDefault();
-      const f = e.target;
-      busy(e.submitter, async () => {
-        const body = { email: f.email.value.trim(), password: f.password.value, name: f.name?.value || "" };
-        const res = await fetch(`${API}/auth/${signup ? "register" : "login"}`, { method: "POST",
-          headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(json.detail || json.message || "Failed");
-        saveWorkspace("");
-        location.hash = "#/home";
-        location.reload();
-      });
-    };
+  const card = (title, text, body) => {
+    el.innerHTML = `<form class="auth-card card" id="auth-form"><div class="auth-logo">${TILE}</div><h1>${title}</h1><p class="muted">${text}</p>${body}</form>`;
+    $("[autofocus]", el)?.focus();
   };
-  render();
+  let status;
+  try {
+    const res = await fetch(API + "/auth/status");
+    if (!res.ok) throw new Error();
+    status = (await res.json()).data;
+  } catch {  // not "no accounts yet": the server just didn't answer
+    card("Can't reach SecondMe", "The server didn't answer. Check your connection and try again.",
+      `<button class="btn primary auth-submit" type="submit">Try again</button>`);
+    $("#auth-form").onsubmit = (e) => { e.preventDefault(); location.reload(); };
+    return;
+  }
+  const mail = status.email || { register: false, reset: false, domains: [] };
+  const linkToken = mailedToken();
+  const post = async (path, body) => {
+    const res = await fetch(API + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof json.detail === "string" ? json.detail : json.message || "Failed");
+  };
+  const enter = () => { saveWorkspace(""); history.replaceState(null, "", "#/home"); location.reload(); };
+  const link = (mode, label) => `<button type="button" class="btn ghost" data-mode="${mode}">${label}</button>`;
+  const submit = (label) => `<button class="btn primary auth-submit" type="submit">${label}</button>`;
+  const email = field("Email", `<input name="email" type="email" required autocomplete="email" autofocus>`);
+  const name = field("Name", `<input name="name" autocomplete="name">`);
+  const newPassword = field("Password", `<input name="password" type="password" required minlength="8" autocomplete="new-password">`, "At least 8 characters.");
+  const allowed = mail.domains.map((d) => "@" + esc(d)).join(", ");
+
+  const screens = {
+    first: () => [card("Welcome to SecondMe", "Create the first account — it becomes the administrator.", name + email + newPassword + submit("Create account")),
+      async (f) => { await post("/auth/register", { email: f.email.value.trim(), password: f.password.value, name: f.name.value }); enter(); }],
+    login: () => [card("Sign in to SecondMe", status.deployment === "server" ? "Your team's shared second brain." : "Your second brain, on this computer.",
+      email + field("Password", `<input name="password" type="password" required autocomplete="current-password">`) + submit("Sign in")
+      + (mail.reset ? link("forgot", "Forgot your password?") : "")
+      + (mail.register || status.allow_signup ? link("register", "Create an account") : `<p class="muted small">No account? Ask your SecondMe admin.</p>`)),
+      async (f) => { await post("/auth/login", { email: f.email.value.trim(), password: f.password.value }); enter(); }],
+    register: () => mail.register
+      ? [card("Create your account", `We'll send you a link to confirm your address (${allowed}) and choose a password.`,
+          name + email + submit("Send me the link") + link("login", "I have an account")),
+        async (f) => { await post("/auth/request-signup", { email: f.email.value.trim(), name: f.name.value }); sent(f.email.value.trim()); }]
+      : [card("Create your account", "Your own private workspace.", name + email + newPassword + submit("Create account") + link("login", "I have an account")),
+        async (f) => { await post("/auth/register", { email: f.email.value.trim(), password: f.password.value, name: f.name.value }); enter(); }],
+    forgot: () => [card("Forgot your password?", "Enter your email. If you have an account, we'll send you a link to choose a new password.",
+      email + submit("Send me the link") + link("login", "Back to sign in")),
+      async (f) => { await post("/auth/forgot-password", { email: f.email.value.trim() }); sent(f.email.value.trim()); }],
+    password: () => [card("Choose your password", `For ${esc(linkToken.email)}.`,
+      `<input type="hidden" name="username" autocomplete="username" value="${esc(linkToken.email)}">` + newPassword
+      + field("Repeat it", `<input name="again" type="password" required autocomplete="new-password">`) + submit("Save and sign in") + link("login", "Back to sign in")),
+      async (f) => {
+        if (f.password.value !== f.again.value) throw new Error("The two passwords are different");
+        await post("/auth/set-password", { token: linkToken.token, password: f.password.value }); enter();
+      }],
+  };
+  const sent = (address) => {
+    card("Check your inbox", `If ${esc(address)} can be used here, a mail with a link is on its way. The link works for 1 hour. Look in your spam folder too.`,
+      link("login", "Back to sign in"));
+    wire();
+  };
+  const wire = () => el.querySelectorAll("[data-mode]").forEach((b) => { b.onclick = () => show(b.dataset.mode); });
+  const show = (mode) => {
+    if (mode !== "password" && linkToken) history.replaceState(null, "", "#/home");
+    const [, action] = screens[mode]();
+    wire();
+    $("#auth-form").onsubmit = (e) => { e.preventDefault(); busy(e.submitter, () => action(e.target)); };
+  };
+  show(linkToken ? "password" : !status.has_users ? "first" : "login");
 }
+
+/** {token, email} of a mailed link in the address bar, or null. The server checks the token; here it's only read. */
+function mailedToken() {
+  const token = location.hash.match(/^#\/set-password\?token=([\w.-]+)$/)?.[1];
+  if (!token) return null;
+  try {
+    const bytes = Uint8Array.from(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+    const claims = JSON.parse(new TextDecoder().decode(bytes));
+    return { token, email: claims.email || claims.sub };
+  } catch { return { token, email: "your account" }; }
+}
+
+const mailCard = (m) => `<section class="card"><div class="card-head"><h2>Email server (SMTP)</h2><span class="hint">Administrator</span></div>
+  <form class="card-body stack" id="mail" autocomplete="off">
+    <p class="muted small">SecondMe sends its links with it: register, invitation, forgotten password.</p>
+    <div class="grid g3">${field("Server", `<input name="host" required placeholder="mail.company.com" value="${esc(m.host)}">`)}
+      ${field("Port", `<input name="port" type="number" min="1" max="65535" required value="${esc(m.port || 25)}">`)}
+      ${field("Sender name", `<input name="sender_name" value="${esc(m.sender_name || "SecondMe")}">`)}</div>
+    <div class="grid g3">${field("Sender email", `<input name="sender_email" type="email" required value="${esc(m.sender_email)}">`)}
+      ${field("Username", `<input name="username" autocomplete="off" value="${esc(m.username)}">`)}
+      ${field("Password", `<input name="password" type="password" autocomplete="new-password" placeholder="${m.has_password ? "saved" : ""}">`)}</div>
+    ${field("Who may register", `<input name="signup_domains" placeholder="company.com" value="${esc((m.signup_domains || []).join(", "))}">`,
+      "Email domains, separated by commas. Empty: nobody, admins add people.")}
+    ${m.public_url ? "" : `<p class="small" style="color:var(--warn)">Set PUBLIC_URL on the server: without it the mails can't contain a link.</p>`}
+    <div class="row end">${m.configured ? `<button class="btn ghost danger" type="button" id="mail-clear">Remove</button>` : ""}<button class="btn primary" type="submit">Save</button></div></form>
+  ${m.configured ? `<form class="card-body row" id="mail-test" style="border-top:1px solid var(--border)">
+    <input name="to" type="email" required value="${esc(session.user.email)}" style="flex:1;min-width:180px"><button class="btn" type="submit">Send test email</button></form>` : ""}</section>`;
 
 // -- account: profile, access tokens, workspace members, admin
 pages.account = async () => {
@@ -2697,6 +2759,7 @@ pages.account = async () => {
   const ws = session.workspaces.find((w) => w.id === session.workspace.id) || {};
   const isOwner = session.workspace.role === "owner";
   const admin = session.user.is_admin ? await api("/admin/users") : null;
+  const mail = admin && session.status?.deployment === "server" ? await api("/admin/email") : null;
   view.innerHTML = `<div class="page">
     ${head("Account", `Signed in as ${esc(session.user.email)}${session.user.is_admin ? " · administrator" : ""}.`,
       `<button class="btn" id="logout">Sign out</button>`)}
@@ -2719,11 +2782,12 @@ pages.account = async () => {
           <div class="list">${admin.items.map((u) => `<div class="li" style="grid-template-columns:auto minmax(0,1fr) auto">
             <div class="ico">${icon("users", "sm")}</div><div><div class="title">${esc(u.name)} ${u.is_admin ? `<span class="badge accent">admin</span>` : ""}${u.is_active ? "" : `<span class="badge">disabled</span>`}</div>
               <div class="meta">${esc(u.email)}${u.last_login_at ? ` · last sign-in ${ago(u.last_login_at)}` : ""}</div></div>
-            <div>${u.id !== session.user.id ? `<button class="btn sm" data-toggle="${u.id}" data-active="${u.is_active}">${u.is_active ? "Disable" : "Enable"}</button>` : ""}</div></div>`).join("")}</div>
+            <div class="row" style="gap:4px"><button class="btn ghost sm" data-edit="${u.id}">Edit</button>${u.id !== session.user.id ? `<button class="btn sm" data-toggle="${u.id}" data-active="${u.is_active}">${u.is_active ? "Disable" : "Enable"}</button>` : ""}</div></div>`).join("")}</div>
           <form class="card-body stack" id="new-user" style="border-top:1px solid var(--border)">
-            <div class="grid g3">${field("Email", `<input name="email" type="email" required>`)}${field("Name", `<input name="name">`)}${field("Temporary password", `<input name="password" type="text" minlength="8" required>`)}</div>
+            <div class="grid g3">${field("Email", `<input name="email" type="email" required>`)}${field("Name", `<input name="name">`)}${field("Temporary password", `<input name="password" type="text" minlength="8" ${mail?.configured ? `placeholder="empty: mailed" title="Leave it empty: they get a mail to choose their own password"` : "required"}>`)}</div>
             <div class="row end"><label class="chk"><input type="checkbox" name="is_admin">Administrator</label><button class="btn primary" type="submit">Create user</button></div></form>
         </section>` : ""}
+        ${mail ? mailCard(mail) : ""}
       </div>
       <div class="stack">
         <section class="card"><div class="card-head"><h2>Access tokens</h2><span class="hint">For Claude Code, VS Code and the runner</span></div>
@@ -2759,9 +2823,23 @@ pages.account = async () => {
   }); });
   $("#new-user")?.addEventListener("submit", (e) => { e.preventDefault(); busy(e.submitter, async () => {
     const f = e.target;
-    await api("/admin/users", { method: "POST", body: { email: f.email.value, name: f.name.value, password: f.password.value, is_admin: f.is_admin.checked } });
-    toast("User created — share the temporary password with them"); reload();
+    const made = await api("/admin/users", { method: "POST", body: { email: f.email.value, name: f.name.value, password: f.password.value, is_admin: f.is_admin.checked } });
+    toast(made.invited ? `Invitation sent to ${made.invited}` : "User created — share the temporary password with them"); reload();
   }); });
+  $("#mail")?.addEventListener("submit", (e) => { e.preventDefault(); busy(e.submitter, async () => {
+    const f = e.target;
+    await api("/admin/email", { method: "PUT", body: { host: f.host.value, port: Number(f.port.value), sender_name: f.sender_name.value,
+      sender_email: f.sender_email.value, username: f.username.value, password: f.password.value, signup_domains: f.signup_domains.value } });
+    toast("Email server saved — now send a test email"); reload();
+  }); });
+  $("#mail-test")?.addEventListener("submit", (e) => { e.preventDefault(); busy(e.submitter, async () => {
+    await api("/admin/email/test", { method: "POST", body: { email: e.target.to.value } });
+    toast(`Test email sent to ${e.target.to.value}`);
+  }); });
+  $("#mail-clear")?.addEventListener("click", (e) => {
+    if (!confirm("Remove the email server? Nobody can register or reset a password then.")) return;
+    busy(e.currentTarget, async () => { await api("/admin/email", { method: "PUT", body: { clear: true } }); reload(); });
+  });
   $("#pw").onsubmit = (e) => { e.preventDefault(); busy(e.submitter, async () => {
     await api("/auth/password", { method: "POST", body: { current: e.target.current.value, new: e.target.new.value } });
     toast("Password changed"); e.target.reset();
@@ -2773,6 +2851,18 @@ pages.account = async () => {
     if (revoke && confirm("Revoke this token? Tools using it stop working.")) await busy(revoke, async () => { await api(`/auth/tokens/${revoke.dataset.revoke}`, { method: "DELETE" }); reload(); });
     const remove = e.target.closest("[data-remove]");
     if (remove && confirm("Remove this member?")) await busy(remove, async () => { await api(`/workspaces/current/members/${remove.dataset.remove}`, { method: "DELETE" }); reload(); });
+    const edit = e.target.closest("[data-edit]");
+    if (edit) {
+      const u = admin.items.find((x) => x.id === edit.dataset.edit);
+      const row = edit.closest(".li");
+      row.outerHTML = `<form class="card-body row" id="edit-user"><input name="email" type="email" required value="${esc(u.email)}" style="flex:1;min-width:180px">
+        <input name="name" required value="${esc(u.name)}" style="flex:1;min-width:120px"><button class="btn primary sm" type="submit">Save</button></form>`;
+      $("#edit-user").onsubmit = (ev) => { ev.preventDefault(); busy(ev.submitter, async () => {
+        await api(`/admin/users/${u.id}`, { method: "PATCH", body: { email: ev.target.email.value, name: ev.target.name.value } });
+        toast("User saved");
+        if (u.id === session.user.id) location.reload(); else reload();
+      }); };
+    }
     const toggle = e.target.closest("[data-toggle]");
     if (toggle) await busy(toggle, async () => { await api(`/admin/users/${toggle.dataset.toggle}`, { method: "PATCH", body: { is_active: toggle.dataset.active !== "true" } }); reload(); });
   };

@@ -23,7 +23,8 @@ from corewishlib.exceptions import CommonException
 from secondme.application.common.scope import reset_client_ip, reset_scope, set_client_ip, set_scope
 
 SESSION_COOKIE = "secondme_session"
-PUBLIC_PATHS = {"/auth/status", "/auth/login", "/auth/register", "/auth/logout"}
+PUBLIC_PATHS = {"/auth/status", "/auth/login", "/auth/register", "/auth/logout",
+                "/auth/request-signup", "/auth/forgot-password", "/auth/set-password"}
 # OAuth providers redirect the browser here (no session); the single-use state is the proof.
 PUBLIC_EXACT_GET = {"/connections/oauth/google/callback", "/connections/oauth/microsoft/callback"}
 # A new server has no account to sign in with: the HMAC proof of its SECRET_KEY is checked instead.

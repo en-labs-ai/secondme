@@ -303,6 +303,29 @@ class IGoogleAppCredentials(ABC):
         """Remove it (ValueError when it comes from the environment)."""
 
 
+class IEmailService(ABC):
+    """The company's mail server, set up by an admin; SecondMe sends its own mails with it."""
+
+    public_url: str
+    ready: bool  # a mail server is set up and links can point to a public address
+
+    @abstractmethod
+    def get(self) -> dict | None:
+        """{host, port, sender_name, sender_email, username, signup_domains, has_password} or None when not set up."""
+
+    @abstractmethod
+    def save(self, values: dict, password: str) -> None:
+        """Store it; an empty password keeps the saved one."""
+
+    @abstractmethod
+    def clear(self) -> None:
+        """Remove it."""
+
+    @abstractmethod
+    async def send(self, to: str, subject: str, text: str, button: str = "", url: str = "") -> None:
+        """Send one mail (ValueError with a readable reason when that fails)."""
+
+
 class IDataImporter(ABC):
     """Fills a new, empty server with a desktop app's data."""
 

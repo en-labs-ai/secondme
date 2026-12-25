@@ -28,6 +28,7 @@ from secondme.application.common.interfaces import (
     ICertificateInspector,
     ICodeRunner,
     IDataImporter,
+    IEmailService,
     IGoogleAppCredentials,
     IHostRunner,
     ILocationService,
@@ -88,6 +89,7 @@ from secondme.infrastructure.seeding.starter_kit import install_starter_kit
 from secondme.infrastructure.services.background import BackgroundService
 from secondme.infrastructure.services.code_chat_store import FileCodeChatStore
 from secondme.infrastructure.services.data_import import DataImporter
+from secondme.infrastructure.services.email_service import EmailService
 from secondme.infrastructure.services.embedder import OpenAICompatibleEmbedder
 from secondme.infrastructure.services.host_runner import HostRunner, shared_server
 from secondme.infrastructure.services.image_generator import OpenAICompatibleImageGenerator
@@ -285,6 +287,7 @@ class ServiceContainer:
             allow_signup=settings.ALLOW_SIGNUP,
             on_workspace_created=lambda scope: install_starter_kit(self, scope),
         )
+        self.identity.email = self.email = EmailService(settings.home_dir, settings.PUBLIC_URL)
         self.identity.audit, self.identity.notifier = self.audit, self.notifier
 
         # --- CQRS mediator: handlers discovered automatically (like .NET MediatR) ---
@@ -323,6 +326,7 @@ class ServiceContainer:
                 ILocationService: self.location,
                 IHostRunner: self.host_runner,
                 IDataImporter: self.data_importer,
+                IEmailService: self.email,
                 AuditLog: self.audit,
                 Notifier: self.notifier,
                 NotificationRepository: self.notifications,

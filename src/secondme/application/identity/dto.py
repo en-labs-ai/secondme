@@ -29,11 +29,38 @@ class MemberDTO(BaseModel):
 
 class NewUserDTO(BaseModel):
     email: str
-    password: str = Field(min_length=8, max_length=200)
+    password: str = Field(default="", max_length=200)  # empty: the person gets a mail to choose one
     name: str = ""
     is_admin: bool = False
+
+
+class SignupDTO(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    name: str = Field(default="", max_length=200)
+
+
+class EmailAddressDTO(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+
+class SetPasswordDTO(BaseModel):
+    token: str = Field(max_length=4000)
+    password: str = Field(min_length=8, max_length=200)
+
+
+class EmailSettingsDTO(BaseModel):
+    host: str = Field(default="", max_length=255)
+    port: int = Field(default=25, ge=1, le=65535)
+    sender_name: str = Field(default="", max_length=120)
+    sender_email: str = Field(default="", max_length=320)
+    username: str = Field(default="", max_length=320)
+    password: str = Field(default="", max_length=500)
+    signup_domains: str = Field(default="", max_length=1000)
+    clear: bool = False
 
 
 class UserFlagsDTO(BaseModel):
     is_active: bool | None = None
     is_admin: bool | None = None
+    email: str | None = Field(default=None, max_length=320)
+    name: str | None = Field(default=None, max_length=200)
