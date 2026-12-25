@@ -1,6 +1,6 @@
 # Builds the VS Code extension as a ready-to-install file: secondme-code.vsix
 #
-# Push a tag (git tag extension-v1.0.0 && git push origin-new extension-v1.0.0): the file appears on
+# Push a tag (git tag extension-v1.1.0 && git push origin-new extension-v1.1.0): the file appears on
 # the Releases page. The version comes from the tag.
 # Actions > extension-build > Run workflow: only builds it; download it at the bottom of the run's page.
 name: extension-build
@@ -23,11 +23,14 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - name: Check the code for syntax errors
+      - name: Test
         working-directory: vscode-extension
+        env:
+          RIPGREP: /usr/bin/rg  # the search tests are skipped without it
         run: |
-          node --check extension.js
-          node --check media/chat.js
+          sudo apt-get update && sudo apt-get install -y ripgrep
+          for file in extension.js host/*.js lib/*.js media/*.js; do node --check "$file"; done
+          node --test test/*.test.js
       - name: Build the extension
         working-directory: vscode-extension
         # Without a tag the version is empty and the one in package.json is used.

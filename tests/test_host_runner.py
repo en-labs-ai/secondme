@@ -7,7 +7,7 @@ import threading
 import httpx
 
 from conftest import API, data
-from secondme.infrastructure.services.host_runner import HostRunner
+from secondme.infrastructure.services.host_runner import HostRunner, shared_server, use_shared_data
 
 
 def fake_server(request: httpx.Request) -> httpx.Response:
@@ -52,7 +52,27 @@ def test_sign_in_once_then_it_serves_in_the_background(tmp_path):
     assert again.config()["server"] == "https://sm.company.com"
 
     runner.disconnect()
-    assert runner.status() == {"available": True, "connected": False, "server": "", "name": "", "state": "off", "error": ""}
+    assert runner.status() == {"available": True, "connected": False, "server": "", "name": "", "use_data": False,
+                               "state": "off", "error": ""}
+
+
+def test_the_servers_data_is_used_until_switched_back(tmp_path):
+    own = {"server": "http://127.0.0.1:8765", "token": "smt_own", "workspace": "w1"}
+    client = tmp_path / "client.json"
+    client.write_text(json.dumps(own))
+    runner = HostRunner(tmp_path, 8765, serve=lambda *a: a[1].wait(5), transport=httpx.MockTransport(fake_server))
+
+    status = asyncio.run(runner.connect("https://sm.company.com", "me@x.com", "right", use_data=True))
+    shared = {"server": "https://sm.company.com", "token": "smt_runner", "workspace": ""}
+    assert status["use_data"] and shared_server(tmp_path) == shared["server"] and json.loads(client.read_text()) == shared
+
+    use_shared_data(tmp_path, False)  # the tray: the own data again, the server's workers stay connected
+    assert shared_server(tmp_path) == "" and json.loads(client.read_text()) == own and runner.config()
+    use_shared_data(tmp_path, True)
+    asyncio.run(runner.connect("https://sm.company.com", token="smt_runner", use_data=True))  # signed in once more
+    assert json.loads(client.read_text()) == shared
+    runner.disconnect()
+    assert shared_server(tmp_path) == "" and json.loads(client.read_text()) == own
 
 
 def test_uses_an_existing_client_login_but_never_this_app_itself(tmp_path):

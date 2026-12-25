@@ -98,7 +98,7 @@ Files that aren't UTF-8 are changed only when VS Code reads them correctly: set 
 
 Download `secondme-code.vsix` from the repo's Releases page, then in VS Code: Extensions > `...` > Install from VSIX.
 
-Pushing a tag such as `extension-v1.0.0` builds that file on GitHub (`.github/workflows/extension-build.yml`).
+Pushing a tag such as `extension-v1.1.0` builds that file on GitHub (`.github/workflows/extension-build.yml`).
 
 To develop it, open this folder in VS Code and press F5. There is no build step: it is plain JavaScript.
 

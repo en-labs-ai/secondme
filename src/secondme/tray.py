@@ -5,6 +5,7 @@ Cinnamon, GNOME with the "AppIndicator" extension) or the X tray. macOS: menu ba
 
     Open SecondMe        (also a double-click on Windows)
     Start at login  [x]
+    Use the shared server  [x]   (only when connected to one: its data or this computer's own)
     Quit SecondMe
 
 No tray on this desktop (or SECONDME_NO_TRAY=1)? The server just runs without an icon.
@@ -44,8 +45,11 @@ def run(server, port: int) -> bool:
     import pystray
     from PIL import Image
 
+    from secondme.infrastructure.config.settings import settings
     from secondme.infrastructure.services import background
+    from secondme.infrastructure.services.host_runner import has_shared_server, shared_server, use_shared_data
 
+    home = settings.home_dir
     thread = threading.Thread(target=server.run, name="secondme-server", daemon=True)
 
     def open_window(icon=None, item=None) -> None:
@@ -53,6 +57,10 @@ def run(server, port: int) -> bool:
 
     def toggle_autostart(icon, item) -> None:
         background.set_autostart(not background.autostart_enabled())
+
+    def toggle_shared(icon, item) -> None:
+        use_shared_data(home, not shared_server(home))
+        background.open_window()
 
     def quit_app(icon, item) -> None:
         server.should_exit = True
@@ -63,6 +71,8 @@ def run(server, port: int) -> bool:
         menu=pystray.Menu(
             pystray.MenuItem("Open SecondMe", open_window, default=True),
             pystray.MenuItem("Start at login", toggle_autostart, checked=lambda item: background.autostart_enabled()),
+            pystray.MenuItem("Use the shared server", toggle_shared, checked=lambda item: bool(shared_server(home)),
+                             visible=lambda item: has_shared_server(home)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit SecondMe", quit_app),
         ),

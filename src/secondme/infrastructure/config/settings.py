@@ -18,7 +18,7 @@ class Settings(BaseSettings):
 
     # --- Application ---
     APP_NAME: str = "SecondMe"
-    APP_VERSION: str = "1.0.1"
+    APP_VERSION: str = "1.1.0"
     DEBUG: bool = False
     # Local app: listen on loopback only (it stores your API keys and can fetch URLs).
     HOST: str = "127.0.0.1"

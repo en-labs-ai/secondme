@@ -82,7 +82,12 @@ class ApiClient:
         if self.config.workspace:
             headers["X-Workspace"] = self.config.workspace
         # `http` lets tests pass FastAPI's TestClient (an httpx.Client) instead of the network.
-        self._http = http or httpx.Client(base_url=self.config.server, timeout=timeout)
+        if http is None:
+            from secondme.infrastructure.services.tls import system_context
+
+            # The system's certificates: a company server often has one from the company's own CA.
+            http = httpx.Client(base_url=self.config.server, timeout=timeout, verify=system_context())
+        self._http = http
         self._headers = headers
 
     def for_workspace(self, workspace_id: str) -> ApiClient:

@@ -27,6 +27,7 @@ from secondme.application.common.interfaces import (
     IBackgroundService,
     ICertificateInspector,
     ICodeRunner,
+    IDataImporter,
     IGoogleAppCredentials,
     IHostRunner,
     ILocationService,
@@ -59,7 +60,7 @@ from secondme.infrastructure import security
 from secondme.infrastructure.connectors.factory import ConnectorFactory, Crypto
 from secondme.infrastructure.connectors.google_app import GoogleAppCredentials
 from secondme.infrastructure.connectors.microsoft import OAuthAppCredentials
-from secondme.infrastructure.database.session import SessionLocal, create_schema
+from secondme.infrastructure.database.session import SessionLocal, create_schema, engine
 from secondme.infrastructure.repositories.sql_repositories import (
     SqlActivityRepository,
     SqlAgentRepository,
@@ -86,8 +87,9 @@ from secondme.infrastructure.repositories.sql_repositories import (
 from secondme.infrastructure.seeding.starter_kit import install_starter_kit
 from secondme.infrastructure.services.background import BackgroundService
 from secondme.infrastructure.services.code_chat_store import FileCodeChatStore
+from secondme.infrastructure.services.data_import import DataImporter
 from secondme.infrastructure.services.embedder import OpenAICompatibleEmbedder
-from secondme.infrastructure.services.host_runner import HostRunner
+from secondme.infrastructure.services.host_runner import HostRunner, shared_server
 from secondme.infrastructure.services.image_generator import OpenAICompatibleImageGenerator
 from secondme.infrastructure.services.integrations import IntegrationService
 from secondme.infrastructure.services.job_queue import make_queue
@@ -140,6 +142,7 @@ class ServiceContainer:
         self.fetcher = HttpWebFetcher(timeout=settings.FETCH_TIMEOUT_SECONDS, allow_private=settings.allow_private_fetch)
         self.integrations = IntegrationService(settings.home_dir)
         self.background = BackgroundService(settings.PORT, is_server=settings.is_server)
+        self.data_importer = DataImporter(settings.home_dir, engine, settings.secret_key)  # desktop data -> new server
         self.location = LocationService(settings.home_dir, is_server=settings.is_server,  # "near me", weather
                                         refresh_minutes=settings.LOCATION_REFRESH_MINUTES)
 
@@ -319,6 +322,7 @@ class ServiceContainer:
                 IBackgroundService: self.background,
                 ILocationService: self.location,
                 IHostRunner: self.host_runner,
+                IDataImporter: self.data_importer,
                 AuditLog: self.audit,
                 Notifier: self.notifier,
                 NotificationRepository: self.notifications,
@@ -356,7 +360,8 @@ class ServiceContainer:
         await asyncio.sleep(20)
         while True:
             try:
-                await self.watches.check_all()
+                if not shared_server(self.settings.home_dir):  # else the shared server checks them
+                    await self.watches.check_all()
             except Exception as exc:  # never stop the loop
                 logger.warning(f"Watch check failed: {exc}")
             await asyncio.sleep(120)

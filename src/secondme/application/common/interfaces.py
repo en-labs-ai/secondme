@@ -225,11 +225,13 @@ class IHostRunner(ABC):
 
     @abstractmethod
     def status(self) -> dict:
-        """{available, connected, server, name, state: off|connecting|online|error, error}."""
+        """{available, connected, server, name, use_data, state: off|connecting|online|error, error}."""
 
     @abstractmethod
-    async def connect(self, server: str, email: str = "", password: str = "", token: str = "") -> dict:
-        """Sign in to the shared server (email + password, or an access token), keep it and start serving."""
+    async def connect(self, server: str, email: str = "", password: str = "", token: str = "",
+                      use_data: bool = False) -> dict:
+        """Sign in to the shared server (email + password, or an access token), keep it and start serving.
+        use_data: the window, Claude Code and VS Code on this computer use the server's data from now on."""
 
     @abstractmethod
     def disconnect(self) -> dict:
@@ -299,6 +301,18 @@ class IGoogleAppCredentials(ABC):
     @abstractmethod
     def clear(self) -> None:
         """Remove it (ValueError when it comes from the environment)."""
+
+
+class IDataImporter(ABC):
+    """Fills a new, empty server with a desktop app's data."""
+
+    @abstractmethod
+    async def check_empty(self) -> None:
+        """BusinessException when the server already has an account."""
+
+    @abstractmethod
+    async def load(self, file: str, proof: str) -> dict:
+        """Import the zip: {rows: {table: n}, files}. PermissionError on a wrong key, ValueError when not empty."""
 
 
 class IModelCatalog(ABC):

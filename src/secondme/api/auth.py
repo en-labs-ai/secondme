@@ -26,6 +26,8 @@ SESSION_COOKIE = "secondme_session"
 PUBLIC_PATHS = {"/auth/status", "/auth/login", "/auth/register", "/auth/logout"}
 # OAuth providers redirect the browser here (no session); the single-use state is the proof.
 PUBLIC_EXACT_GET = {"/connections/oauth/google/callback", "/connections/oauth/microsoft/callback"}
+# A new server has no account to sign in with: the HMAC proof of its SECRET_KEY is checked instead.
+PUBLIC_EXACT_POST = {"/system/import-data"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -37,7 +39,8 @@ class AuthMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
         sub = path[len(self.prefix):]
-        public = sub in PUBLIC_PATHS or (scope.get("method") == "GET" and sub in PUBLIC_EXACT_GET)
+        public = sub in PUBLIC_PATHS or (scope.get("method") == "GET" and sub in PUBLIC_EXACT_GET) or (
+            scope.get("method") == "POST" and sub in PUBLIC_EXACT_POST)
         if scope["type"] != "http" or not path.startswith(self.prefix):
             await self.app(scope, receive, send)
             return

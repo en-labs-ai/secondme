@@ -55,7 +55,7 @@ port yourself with `secondme --port 9000` or `PORT`.
 
 While it runs in the background it shows a **tray icon** (Windows: notification area next to the
 clock; Linux: KDE, XFCE, Cinnamon, or GNOME with the *AppIndicator* extension; macOS: menu bar)
-with *Open SecondMe*, *Start at login* and *Quit SecondMe*. `secondme --background --no-tray` (or
+with *Open SecondMe*, *Start at login*, *Use the shared server* (when connected to one) and *Quit SecondMe*. `secondme --background --no-tray` (or
 `SECONDME_NO_TRAY=1`) runs without it. On Linux, `sudo apt install gir1.2-ayatanaappindicator3-0.1`
 gives the best tray support.
 
@@ -100,6 +100,20 @@ memories), and register the MCP server below. Access tokens are managed on the A
 Security: session cookie is HttpOnly + SameSite=Strict with a CSRF header check; tokens are stored as SHA-256;
 roles are enforced for every command; the URL fetcher refuses internal addresses on a server (SSRF);
 features that would touch the server's own disk are disabled in `DEPLOYMENT=server`.
+
+### Use a central server's data in the desktop app
+
+**Settings > Shared server**: enter the server's address and sign in, with "Use the server's data" checked. The window,
+Claude Code and VS Code then work with the server's data. The tray icon's *Use the shared server* switches back to this
+computer's own data; nothing is copied or deleted by switching.
+
+Move the data you have now (accounts, memories, connections, API keys, files, chats) to a new server, before anyone
+creates an account there:
+
+1. Set the server's `SECRET_KEY` to the text in `~/.secondme/secret.key` (it reads your saved API keys with it).
+2. `pip install -e .`, then `python scripts/move_to_server.py https://your-server`
+
+Redis holds only waiting jobs, so there is nothing to move. Back up the Postgres database and `/data`.
 
 ## Background jobs, runners, search, discovery, evals
 
