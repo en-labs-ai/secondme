@@ -11,7 +11,7 @@ Built on **corewishlib** (FastAPI scaffold, CQRS mediator, `corewishlib.ai` agen
 |---|---|
 | **Capture** | Paste a URL → page fetched, summarized, auto-tagged, categorized. Notes too. Duplicate URLs detected. |
 | **Bookmark import** | Import Chrome/Edge/Firefox/Safari bookmark exports. Folders become tags. |
-| **Ask brain** | Chat that searches your knowledge, saves URLs you send, **auto-runs matching skills** and can hand work to teams. |
+| **Ask brain** | Chat that searches your knowledge, saves URLs you send, **auto-runs matching skills** and can hand work to teams. Its thinking and steps show while it works; Esc stops it, and it goes on while you open other pages. |
 | **Knowledge map** | Interactive graph: links/notes ↔ tags ↔ skills. |
 | **Habits** | Dashboard: activity by day, top interests, most used, **forgotten gems** (saved, never opened). |
 | **Skills** | Reusable procedures (instructions + trigger keywords + allowed tools). |
@@ -49,6 +49,10 @@ MCP server and the Claude Code hooks start it themselves (`secondme --background
 instance). **Settings > Run in background**: start it when you sign in (Windows: `HKCU\...\Run`,
 macOS: LaunchAgent, Linux: `~/.config/autostart` entry) or stop it.
 
+It listens on port 8765. When another program uses that port, SecondMe takes the next free one and stays there;
+`app.json` in the data folder says which, and Claude Code, the hooks and the VS Code extension follow it. Choose a
+port yourself with `secondme --port 9000` or `PORT`.
+
 While it runs in the background it shows a **tray icon** (Windows: notification area next to the
 clock; Linux: KDE, XFCE, Cinnamon, or GNOME with the *AppIndicator* extension; macOS: menu bar)
 with *Open SecondMe*, *Start at login* and *Quit SecondMe*. `secondme --background --no-tray` (or
@@ -66,6 +70,7 @@ Everything is in one folder, `~/.secondme` (Windows: `C:\Users\<you>\.secondme`)
 | `webview/` | The desktop window's browser cache |
 | `secret.key` | Signs sessions and encrypts API keys (local installs; servers use `SECRET_KEY`) |
 | `client.json` | Server URL + access token used by the MCP server and hooks |
+| `app.json` | Where SecondMe runs on this computer, and the command that starts it |
 
 Not stored: chat conversations (in memory until the app closes). Written elsewhere only when you ask:
 worker output in the project folder you choose; `~/.claude.json`, `~/.claude/settings.json`,

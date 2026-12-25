@@ -84,30 +84,34 @@ code { background: var(--surface-2); border: 1px solid var(--border); padding: 0
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 svg.i { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 svg.i.sm { width: 14px; height: 14px; }
+/* Windows draws thick scrollbars: thin ones in the theme's colours */
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 ::selection { background: var(--lime); color: var(--lime-ink); }
 a.link, .prose a { text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 
 /* ---------- shell ---------- */
 .app { display: grid; grid-template-columns: 228px minmax(0, 1fr); height: 100vh; }
-.sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 12px 8px; gap: 4px; overflow-y: auto; background: var(--bg); }
+.sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 12px 8px; gap: 4px; min-height: 0; background: var(--bg); }
+.nav-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 12px; font-weight: 600; letter-spacing: -.01em; }
 .brand svg { width: 24px; height: 24px; flex: none; }
 .brand .mk-solid { fill: var(--mark-solid); }
 .brand .mk-ring { fill: none; stroke: var(--mark-ring); }
 .brand .mk-lens { fill: var(--lime); }
 .search-btn {
-  display: flex; align-items: center; gap: 8px; white-space: nowrap; font-size: 12.5px; margin: 0 4px 8px; padding: 6px 8px; border-radius: var(--r);
-  border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; font: inherit;
+  display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; margin: 0 4px 8px; padding: 6px 8px; border-radius: var(--r);
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; font: inherit; font-size: 12.5px;
 }
+.search-btn span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .search-btn:hover { border-color: var(--border-strong); color: var(--text-2); }
-.search-btn kbd { margin-left: auto; }
-.nav-label { font-size: 11px; font-weight: 500; color: var(--faint); padding: 12px 10px 4px; }
-.nav a { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px; border-radius: 6px; color: var(--text-2); }
+.search-btn kbd { margin-left: auto; flex: none; }
+.nav-label { font-size: 11px; font-weight: 500; color: var(--muted); padding: 10px 10px 3px; }
+.nav a { display: flex; align-items: center; gap: 9px; height: 28px; padding: 0 10px; border-radius: 6px; color: var(--text-2); }
 .nav a:hover { background: var(--surface-2); color: var(--text); }
 .nav a.active { background: var(--surface-2); color: var(--text); font-weight: 500; box-shadow: inset 2px 0 0 var(--accent); }
 .nav a.active svg { stroke: var(--accent); }
 .nav svg.i { stroke: var(--muted); }
-.side-foot { margin-top: auto; padding: 8px; }
+.side-foot { padding: 6px 4px 0; border-top: 1px solid var(--border); }
 .model-status { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px; color: var(--muted); font-size: 12px; }
 .model-status:hover { background: var(--surface-2); color: var(--text-2); }
 .model-status span.txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -359,7 +363,7 @@ details.tool pre { border-top: 1px solid var(--border); padding: 8px 10px; max-h
   .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { flex-direction: row; align-items: center; border-right: 0; border-bottom: 1px solid var(--border); overflow-x: auto; padding: 6px 10px; }
   .brand { padding: 0 8px 0 0; } .brand span, .nav-label, .side-foot, .search-btn span, .search-btn kbd { display: none; }
-  .nav { display: flex; } .nav a span { display: none; }
+  .nav-scroll { display: contents; } .nav { display: flex; } .nav a span { display: none; }
   .search-btn { margin: 0 6px 0 0; }
   .page { padding: 16px 16px 48px; }
   .suggest { grid-template-columns: 1fr; }
@@ -484,13 +488,26 @@ main { overflow-x: hidden; }
 .step.ok svg { color: var(--ok); }
 .step.err svg { color: var(--err); }
 .step.run { color: var(--text); }
-.step .spin { width: 11px; height: 11px; }
+.step .spin, .thought .spin { width: 11px; height: 11px; flex: none; }
+.step svg.i { flex: none; }
+.prose.note { color: var(--text-2); font-size: 13px; }
+.thought summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 7px; min-height: 20px; color: var(--muted); }
+.thought summary::-webkit-details-marker, .steps-done summary::-webkit-details-marker { display: none; }
+.thought summary:hover, .steps-done summary:hover { color: var(--text-2); }
+.thought[open] > summary svg, .steps-done[open] > summary svg { transform: rotate(90deg); }
+.thought-text { margin: 4px 0 4px 5px; padding: 2px 0 2px 13px; border-left: 2px solid var(--border); color: var(--muted); white-space: pre-wrap;
+  overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.ended { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+.ended.err { color: var(--err); }
+.msg-user.waiting { opacity: .65; border-style: dashed; }
+.msg-user.waiting .meta { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 11.5px; color: var(--muted); white-space: normal; }
 
-.steps-done { margin-top: 8px; font-size: 12px; color: var(--muted); }
-.steps-done summary { cursor: pointer; display: flex; gap: 6px; align-items: center; }
-.steps-done .steps { margin: 6px 0 0 18px; }
+.steps-done { margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+.steps-done summary { list-style: none; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+.steps-done .steps { margin: 6px 0 0 20px; }
+.live .steps, .steps-done .steps { padding-left: 0; }
 
 /* the answer being written */
 .prose.writing:empty { display: none; }
-.prose.writing > :last-child::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; margin-left: 1px; }
-@keyframes blink { to { opacity: 0; } }
+.prose.writing > :last-child::after { content: "▍"; color: var(--accent); animation: caret 1s steps(2) infinite; margin-left: 1px; }
+@keyframes caret { to { opacity: 0; } }
