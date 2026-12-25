@@ -36,7 +36,8 @@ class RedisJobQueue(IJobQueue):
     def __init__(self, url: str):
         import redis.asyncio as redis
 
-        self._redis = redis.from_url(url, decode_responses=True)
+        # Longer than pop() waits: newer redis clients give up reading after 5 s by default
+        self._redis = redis.from_url(url, decode_responses=True, socket_timeout=30)
 
     async def push(self, job_id: str) -> None:
         await self._redis.lpush(QUEUE_KEY, job_id)
