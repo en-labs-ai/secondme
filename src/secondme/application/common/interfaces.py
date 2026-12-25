@@ -35,7 +35,8 @@ class ISettingsStore(ABC):
 
     Shape: {"providers": [{id, name, type, model, api_key, base_url}],
             "default_provider_id": str, "enrich_provider_id": str, "ai_max_iterations": int}
-    An empty default_provider_id means offline mode.
+    An empty default_provider_id means offline mode. Providers an administrator shares with everyone
+    are in every workspace's list ("shared"; "own" and "can_edit" say whose they are and who changes them).
     """
 
     @abstractmethod

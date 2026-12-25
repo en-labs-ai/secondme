@@ -63,7 +63,10 @@ class ModelProvider(IModelProvider):
         return int(self._store.get().get("ai_max_iterations") or 8)
 
     def provider_config(self, provider_id: str) -> dict | None:
-        return next((p for p in self._store.get().get("providers", []) if p["id"] == provider_id), None)
+        provider = next((p for p in self._store.get().get("providers", []) if p["id"] == provider_id), None)
+        if provider and provider.get("shared"):  # external tools and runners never get the company's key
+            return {**provider, "api_key": ""}
+        return provider
 
     def label(self, provider_id: str | None = None) -> str:
         config = self._store.get()

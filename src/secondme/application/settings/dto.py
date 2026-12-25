@@ -32,6 +32,7 @@ class ProviderDTO(BaseModel):
     clear_api_key: bool = False
     tls_mode: str | None = None  # system | custom | insecure
     ca_pem: str | None = None  # certificate to trust when tls_mode = custom
+    shared: bool | None = None  # every workspace may use it (administrators only); None = leave as it is
 
 
 class CertificateFetchDTO(BaseModel):

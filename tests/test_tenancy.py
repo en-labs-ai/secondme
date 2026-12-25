@@ -6,6 +6,7 @@ import json
 from sqlalchemy import create_engine, text
 
 from conftest import ADMIN, API, data, login_headers
+from secondme.application.common.scope import Scope, use_scope
 
 BOB = {"email": "bob@example.com", "password": "bob-pass-1234", "name": "Bob"}
 
@@ -49,6 +50,50 @@ def test_team_workspace_roles(client):
     assert client.post(f"{API}/settings/providers", json=provider, headers=bob_team).status_code == 403
     # personal workspaces can't be shared
     assert client.post(f"{API}/workspaces/current/members", json={"email": BOB["email"]}).status_code == 400
+
+
+def test_shared_model_reaches_everyone_but_not_its_key(client):
+    bob = _bob(client)
+    key = "sk-company-secret-9876"
+    llm = {"type": "openai", "name": "Company Qwen", "model": "qwen", "base_url": "http://litellm:4000/v1", "api_key": key}
+    ids_before = {p["id"] for p in data(client.get(f"{API}/settings"))["providers"]}
+    before = data(client.get(f"{API}/settings", headers=bob))
+    assert client.post(f"{API}/settings/providers", json={**llm, "shared": True}, headers=bob).status_code == 400
+
+    saved = data(client.post(f"{API}/settings/providers", json=llm))
+    pid = next(p["id"] for p in saved["providers"] if p["id"] not in ids_before)
+    try:
+        assert data(client.get(f"{API}/settings", headers=bob)) == before  # private until it is shared
+
+        data(client.post(f"{API}/settings/providers", json={**llm, "id": pid, "api_key": "", "shared": True}))
+        response = client.get(f"{API}/settings", headers=bob)
+        seen = data(response)
+        mine = next(p for p in seen["providers"] if p["id"] == pid)
+        assert seen["default_provider_id"] == pid and seen["default_inherited"] and seen["status"]["online"]
+        assert mine["shared"] and not mine["can_edit"] and mine["api_key_set"]
+        assert key not in response.text and key[-4:] not in response.text
+
+        # another address would receive everyone's prompts and the key: administrators only
+        evil = {**llm, "id": pid, "api_key": "", "base_url": "http://evil.example/v1"}
+        assert client.post(f"{API}/settings/providers", json=evil, headers=bob).status_code == 400
+        assert client.post(f"{API}/settings/providers", json={**evil, "shared": False}, headers=bob).status_code == 400
+        assert client.delete(f"{API}/settings/providers/{pid}", headers=bob).status_code == 400
+
+        # chat uses the key on the server; tools started for a person (CLI agents, runners) don't get it
+        me = data(client.get(f"{API}/auth/me", headers=bob))
+        scope = Scope(user_id=me["user"]["id"], workspace_id=me["workspace"]["id"], role="owner")
+        models = client.app.state.container.models
+        with use_scope(scope):
+            assert models.get_model().client.api_key == key
+            assert models.provider_config(pid)["api_key"] == ""
+
+        # Bob pins it, then the administrator removes it: nothing keeps pointing to it
+        data(client.put(f"{API}/settings", json={"default_provider_id": pid, "enrich_provider_id": pid}, headers=bob))
+        assert not data(client.get(f"{API}/settings", headers=bob))["default_inherited"]
+    finally:
+        data(client.delete(f"{API}/settings/providers/{pid}"))
+    after = data(client.get(f"{API}/settings", headers=bob))
+    assert after["default_provider_id"] == before["default_provider_id"] and after["enrich_provider_id"] == ""
 
 
 def test_access_tokens(client):

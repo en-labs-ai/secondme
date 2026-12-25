@@ -1775,6 +1775,7 @@ const PRESETS = {
   claude: { name: "Claude", type: "anthropic", model: "claude-opus-5-5", base_url: "" },
   openai: { name: "OpenAI", type: "openai", model: "gpt-4.1-mini", base_url: "" },
   ollama: { name: "Ollama (local)", type: "openai", model: "llama3.1", base_url: "http://localhost:11434/v1" },
+  litellm: { name: "LiteLLM", type: "openai", model: "", base_url: "https://" },
   vllm: { name: "vLLM", type: "openai", model: "Qwen/Qwen2.5-Coder-32B-Instruct", base_url: "http://localhost:8000/v1" },
   lmstudio: { name: "LM Studio (local)", type: "openai", model: "local-model", base_url: "http://localhost:1234/v1" },
 };
@@ -1783,6 +1784,7 @@ pages.settings = async () => {
   const st = (id) => s.status.providers.find((p) => p.id === id) || {};
   const opts = (sel, emptyLabel) => `<option value="">${emptyLabel}</option>` + s.providers.map((p) =>
     `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`).join("");
+  const inherited = s.default_inherited && s.providers.find((p) => p.id === s.default_provider_id);
   view.innerHTML = `<div class="page">
     ${head("Settings", "Add several model providers, then pick per agent and skill which one runs it. Keys stay on this computer.")}
     <div id="bg-card"></div>
@@ -1793,17 +1795,17 @@ pages.settings = async () => {
         <section class="card"><div class="card-head"><h2>Model providers</h2><span class="hint">${s.providers.length} configured</span></div>
           <div class="list" id="plist">${s.providers.map((p) => `<div class="li" data-id="${p.id}">
             <div class="ico">${icon("cpu", "sm")}</div>
-            <div><div class="title row" style="gap:6px">${esc(p.name)}${p.id === s.default_provider_id ? `<span class="badge accent">default</span>` : ""}${p.id === s.enrich_provider_id ? `<span class="badge">enrichment</span>` : ""}</div>
+            <div><div class="title row" style="gap:6px">${esc(p.name)}${p.shared ? `<span class="badge ok" title="Everyone on this server can use it">shared</span>` : ""}${p.id === s.default_provider_id ? `<span class="badge accent">default</span>` : ""}${p.id === s.enrich_provider_id ? `<span class="badge">enrichment</span>` : ""}</div>
               <div class="meta"><span class="dot ${st(p.id).online ? "on" : "err"}"></span><span>${esc(p.model)}</span><span class="sep"></span><span>${p.type === "anthropic" ? "Anthropic" : "OpenAI-compatible"}</span>
                 ${p.base_url ? `<span class="sep"></span><span>${esc(p.base_url)}</span>` : ""}${p.api_key_set ? `<span class="sep"></span><span>key ${esc(p.api_key_hint || "set")}</span>` : ""}
                 ${p.tls_mode === "custom" ? `<span class="badge accent" title="${esc(p.ca_info?.subject || "")}">${icon("shield")}pinned certificate</span>` : ""}
                 ${p.tls_mode === "insecure" ? `<span class="badge danger-b">TLS not verified</span>` : ""}</div>
               ${st(p.id).error ? `<div class="meta" style="color:var(--err)">${esc(st(p.id).error)}</div>` : ""}</div>
-            <div class="row" style="gap:2px"><button class="btn sm" data-act="test">Test</button><button class="btn ghost icon sm" data-act="edit" title="Edit">${icon("pencil")}</button>
-              <button class="btn ghost icon sm danger" data-act="del" title="Remove">${icon("trash")}</button></div></div>`).join("")
+            <div class="row" style="gap:2px"><button class="btn sm" data-act="test">Test</button>${p.can_edit ? `<button class="btn ghost icon sm" data-act="edit" title="Edit">${icon("pencil")}</button>
+              <button class="btn ghost icon sm danger" data-act="del" title="Remove">${icon("trash")}</button>` : ""}</div></div>`).join("")
             || empty("No providers", "SecondMe runs in offline mode. Add Claude, OpenAI or a local model.")}</div></section>
         <form class="card" id="df"><div class="card-head"><h2>Defaults</h2></div><div class="card-body stack">
-          ${field("Default model", `<select name="default_provider_id">${opts(s.default_provider_id, "Offline (no AI)")}</select>`, "Chat, Builder, and agents without their own model.")}
+          ${field("Default model", `<select name="default_provider_id">${opts(inherited ? "" : s.default_provider_id, inherited ? `Shared model (${esc(inherited.name)})` : s.providers.some((p) => p.shared) ? "Shared model" : "Offline (no AI)")}</select>`, "Chat, Builder, and agents without their own model.")}
           ${field("Enrichment model", `<select name="enrich_provider_id">${opts(s.enrich_provider_id, "Same as default")}</select>`, "Summaries and tags for saved links — a cheap or local model is ideal.")}
           ${field("Max tool steps per run", `<input name="ai_max_iterations" type="number" min="1" max="30" value="${s.ai_max_iterations}">`)}
           <label class="chk"><input type="checkbox" name="verify_answers" ${s.verify_answers !== false ? "checked" : ""}>
@@ -1852,6 +1854,8 @@ pages.settings = async () => {
             <textarea name="ca_pem" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----  … the server's certificate or your company's root CA"></textarea>
           </div>
           <div class="warnbox" id="tls-insecure" hidden>${icon("shield", "sm")}<span>Anyone on the network could read your prompts and the API key. Use this only to test, then pin the certificate instead.</span></div>
+          ${session.user.is_admin ? `<label class="chk"><input type="checkbox" name="shared">
+            Share with everyone on this server (they can use it, but never see the key)</label>` : ""}
           <div class="row end"><button type="button" class="btn ghost" id="pf-reset">Clear</button><button class="btn primary" type="submit">Save provider</button></div>
           <p class="muted small">Use models that support tool calling for chat, skills, teams and the built-in coder.
             vLLM: start it with <code>--enable-auto-tool-choice --tool-call-parser hermes</code> (parser depends on the model).</p></div></form>
@@ -1893,12 +1897,13 @@ pages.settings = async () => {
     pf.id.value = p.id || ""; pf.name.value = p.name || ""; pf.type.value = p.type || "anthropic";
     pf.model.value = p.model || ""; pf.base_url.value = p.base_url || ""; pf.api_key.value = "";
     pf.tls_mode.value = p.tls_mode || "system"; pf.ca_pem.value = "";
+    if (pf.shared) pf.shared.checked = Boolean(p.shared);
     $("#cert-info").innerHTML = p.ca_info ? certCard(p.ca_info, true) + `<p class="muted small">Pinned. Paste or fetch a new one to replace it.</p>` : "";
     tlsUi();
     $("#pf-title").textContent = p.id ? `Edit ${p.name}` : "Add provider";
     $("#key-hint").textContent = p.api_key_set ? `A key is saved (${p.api_key_hint || "hidden"}). Leave empty to keep it.` : "Empty = use the environment variable. Local servers need none.";
   };
-  pf.onclick = (e) => { const b = e.target.closest("[data-preset]"); if (b) fill({ ...PRESETS[b.dataset.preset], id: pf.id.value }); };
+  pf.onclick = (e) => { const b = e.target.closest("[data-preset]"); if (b) fill({ ...PRESETS[b.dataset.preset], id: pf.id.value, shared: pf.shared?.checked }); };
   $("#pf-reset").onclick = () => fill({});
   pf.onsubmit = (e) => {
     e.preventDefault();
@@ -1907,6 +1912,7 @@ pages.settings = async () => {
         model: pf.model.value.trim(), base_url: pf.base_url.value.trim(), api_key: pf.api_key.value, tls_mode: pf.tls_mode.value };
       if (pf.tls_mode.value === "custom" && pf.ca_pem.value.trim()) body.ca_pem = pf.ca_pem.value.trim();
       if (pf.tls_mode.value !== "custom") body.ca_pem = "";
+      if (pf.shared) body.shared = pf.shared.checked;
       await api("/settings/providers", { method: "POST", body });
       toast("Provider saved"); refreshStatus(); pages.settings();
     });
@@ -1964,7 +1970,7 @@ pages.settings = async () => {
         const r = await api(`/settings/providers/${p.id}/test`, { method: "POST" });
         if (r.ok) { toast(`${p.name} works · “${r.reply}”`); return; }
         toast(`${p.name}: ${r.error}`, true);
-        if (r.certificate) {  // self-signed / private CA: open the provider with the certificate fetched
+        if (r.certificate && p.can_edit) {  // self-signed / private CA: open the provider with the certificate fetched
           fill(p); pf.tls_mode.value = "custom"; tlsUi();
           pf.scrollIntoView({ behavior: "smooth", block: "start" });
           fetchCert($("#fetch-cert"));
