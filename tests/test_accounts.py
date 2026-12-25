@@ -180,3 +180,85 @@ def test_sends_through_an_exchange_server_that_only_takes_ntlm(tmp_path, monkeyp
         with pytest.raises(ValueError, match="refused the username or password"):
             email._send("me@example.com", "Hello", "Text", "", "")
         server.shutdown()
+
+
+def test_a_self_signed_mail_server_works_after_trusting_its_certificate(tmp_path):
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from secondme.infrastructure.services.email_service import EmailService
+
+    def certificate(file):
+        key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "EXCHANGE")])
+        now = datetime.now(UTC)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=9))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True).sign(key, hashes.SHA256()))
+        file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+                         + cert.public_bytes(serialization.Encoding.PEM))
+        return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+    pem = certificate(tmp_path / "server.pem")
+    commands = []
+
+    class Exchange(socketserver.BaseRequestHandler):
+        def handle(self):
+            sock, tls = self.request, False
+            sock.sendall(b"220 exchange\r\n")
+            try:
+                while line := sock.recv(65536).decode():
+                    commands.append((tls, line.strip()))
+                    word = line.split()[0].upper()
+                    if word == "EHLO":
+                        sock.sendall(b"250-exchange\r\n250 AUTH LOGIN\r\n" if tls else b"250-exchange\r\n250 STARTTLS\r\n")
+                    elif word == "STARTTLS":
+                        sock.sendall(b"220 go\r\n")
+                        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                        context.load_cert_chain(tmp_path / "server.pem")
+                        sock, tls = context.wrap_socket(sock, server_side=True), True
+                    elif word == "AUTH":
+                        sock.sendall(b"334 UGFzc3dvcmQ6\r\n")
+                        assert base64.b64decode(sock.recv(1000)) == b"smtp-pass"
+                        sock.sendall(b"235 ok\r\n")
+                    elif word == "DATA":
+                        sock.sendall(b"354 go\r\n")
+                        while not sock.recv(65536).endswith(b"\r\n.\r\n"):
+                            pass
+                        sock.sendall(b"250 ok\r\n")
+                    elif word == "QUIT":
+                        sock.sendall(b"221 bye\r\n")
+                        return
+                    else:
+                        sock.sendall(b"250 ok\r\n")
+            except OSError:
+                pass  # the client refused the certificate and hung up
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Exchange) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        email = EmailService(tmp_path, "https://secondme.example.com")
+        values = {**SERVER, "host": "127.0.0.1", "port": server.server_address[1], "signup_domains": []}
+        email.save(values, "")
+        with pytest.raises(ValueError, match="Enter the password"):
+            email._send("me@example.com", "Hello", "Text", "", "")
+        email.save(values, "smtp-pass")
+        with pytest.raises(ValueError, match="isn't trusted yet"):
+            email._send("me@example.com", "Hello", "Text", "", "")
+        assert not any(line.startswith("AUTH") for _, line in commands)
+        shown = email._certificate()
+        assert shown["pem"].strip() == pem.strip() and "EXCHANGE" in shown["subject"]
+        email.trust(shown["pem"])
+        email._send("me@example.com", "Hello", "Text", "", "")
+        assert all(tls for tls, line in commands if line.startswith("AUTH"))
+        email.save(values, "")  # saving again keeps the trust...
+        email._send("me@example.com", "Hello", "Text", "", "")
+        certificate(tmp_path / "server.pem")  # ...but another certificate is refused
+        with pytest.raises(ValueError, match="isn't trusted yet"):
+            email._send("me@example.com", "Hello", "Text", "", "")
+        with pytest.raises(ValueError):
+            email.trust("not a certificate")
+        server.shutdown()

@@ -1,6 +1,7 @@
 """Sends SecondMe's own mails (confirm an address, reset a password) through the company's mail server.
 
 An admin fills in the server on the Account page; it is kept in SECONDME_HOME/email.json, the password encrypted.
+A server with its own (self-signed) certificate works after the admin trusted exactly that certificate.
 Sign-in to the mail server: PLAIN / LOGIN, or NTLM for an Exchange server that offers nothing else.
 """
 
@@ -10,6 +11,7 @@ import asyncio
 import base64
 import json
 import smtplib
+import ssl
 from email.headerregistry import Address
 from email.message import EmailMessage
 from html import escape
@@ -17,7 +19,7 @@ from pathlib import Path
 
 from secondme.application.common.interfaces import IEmailService
 from secondme.infrastructure.security import decrypt_secret, encrypt_secret
-from secondme.infrastructure.services.tls import system_context
+from secondme.infrastructure.services.tls import custom_context, describe_pem, system_context
 
 _CONTEXT = "smtp:password"
 FIELDS = ("host", "port", "sender_name", "sender_email", "username", "signup_domains")
@@ -45,8 +47,11 @@ class EmailService(IEmailService):
         # Another server or user: the saved password isn't sent there.
         same = all(saved.get(name) == values[name] for name in ("host", "port", "username"))
         password_enc = encrypt_secret(password, _CONTEXT) if password else saved.get("password_enc", "") if same else ""
-        self._file.write_text(json.dumps({**{name: values[name] for name in FIELDS}, "password_enc": password_enc}),
-                              encoding="utf-8")
+        certificate = saved.get("certificate", "") if (saved.get("host"), saved.get("port")) == (values["host"], values["port"]) else ""
+        self._write({**{name: values[name] for name in FIELDS}, "password_enc": password_enc, "certificate": certificate})
+
+    def _write(self, data: dict) -> None:
+        self._file.write_text(json.dumps(data), encoding="utf-8")
         try:
             self._file.chmod(0o600)
         except OSError:
@@ -54,6 +59,30 @@ class EmailService(IEmailService):
 
     def clear(self) -> None:
         self._file.unlink(missing_ok=True)
+
+    async def certificate(self) -> dict:
+        return await asyncio.to_thread(self._certificate)
+
+    def _certificate(self) -> dict:
+        settings = self.get()
+        if settings is None:
+            raise ValueError("The email server isn't set up")
+        look = ssl.create_default_context()  # only to read the certificate: nothing is sent over this connection
+        look.check_hostname, look.verify_mode = False, ssl.CERT_NONE
+        try:
+            with _connect(settings["host"], settings["port"], look) as server:
+                if not _encrypted(server):
+                    raise ValueError("The email server doesn't use a certificate")
+                pem = ssl.DER_cert_to_PEM_cert(server.sock.getpeercert(binary_form=True))
+        except (OSError, smtplib.SMTPException) as exc:
+            raise ValueError(f"Can't reach the email server ({exc})") from exc
+        return {"pem": pem, **describe_pem(pem)}
+
+    def trust(self, pem: str) -> None:
+        if self.get() is None:
+            raise ValueError("The email server isn't set up")
+        describe_pem(pem)  # ValueError when it isn't a certificate
+        self._write({**json.loads(self._file.read_text(encoding="utf-8")), "certificate": pem})
 
     async def send(self, to: str, subject: str, text: str, button: str = "", url: str = "") -> None:
         await asyncio.to_thread(self._send, to, subject, text, button, url)
@@ -68,12 +97,17 @@ class EmailService(IEmailService):
         message["To"] = to
         message.set_content(f"{text}\n\n{url}\n" if url else text)
         message.add_alternative(_html(subject, text, button, url), subtype="html")
-        password = decrypt_secret(json.loads(self._file.read_text(encoding="utf-8"))["password_enc"], _CONTEXT)
+        saved = json.loads(self._file.read_text(encoding="utf-8"))
+        password = decrypt_secret(saved["password_enc"], _CONTEXT)
+        if settings["username"] and not password:
+            raise ValueError(f"Enter the password of {settings['username']} and save")
         try:
-            with _connect(settings["host"], settings["port"]) as server:
-                if settings["username"] and password:
+            with _connect(settings["host"], settings["port"], _trust(saved.get("certificate", ""))) as server:
+                if settings["username"]:
                     _sign_in(server, settings["username"], password)
                 server.send_message(message, settings["sender_email"], [to])
+        except ssl.SSLCertVerificationError as exc:
+            raise ValueError("The email server's certificate isn't trusted yet") from exc
         except smtplib.SMTPAuthenticationError as exc:
             raise ValueError(f"The email server refused the username or password ({_reply(exc)})") from exc
         except smtplib.SMTPRecipientsRefused as exc:
@@ -85,21 +119,32 @@ class EmailService(IEmailService):
             raise ValueError(f"Can't reach the email server {settings['host']}:{settings['port']} ({exc})") from exc
 
 
-def _connect(host: str, port: int) -> smtplib.SMTP:
+def _trust(certificate: str) -> ssl.SSLContext:
+    if not certificate:
+        return system_context()
+    context = custom_context(certificate)
+    context.check_hostname = False  # exactly this one certificate is accepted, whatever name is written in it
+    return context
+
+
+def _encrypted(server: smtplib.SMTP) -> bool:
+    return isinstance(server.sock, ssl.SSLSocket) or hasattr(server.sock, "cipher")
+
+
+def _connect(host: str, port: int, context: ssl.SSLContext) -> smtplib.SMTP:
     if port == 465:
-        return smtplib.SMTP_SSL(host, port, timeout=20, context=system_context())
+        return smtplib.SMTP_SSL(host, port, timeout=20, context=context)
     server = smtplib.SMTP(host, port, timeout=20)
     server.ehlo()
     if server.has_extn("starttls"):
-        server.starttls(context=system_context())
+        server.starttls(context=context)
         server.ehlo()
     return server
 
 
 def _sign_in(server: smtplib.SMTP, username: str, password: str) -> None:
     methods = server.esmtp_features.get("auth", "").upper().split()
-    encrypted = hasattr(server.sock, "cipher")
-    if "NTLM" in methods and not (encrypted and {"PLAIN", "LOGIN"} & set(methods)):
+    if "NTLM" in methods and not (_encrypted(server) and {"PLAIN", "LOGIN"} & set(methods)):
         _ntlm(server, username, password)  # never sends the password itself
     elif methods:
         server.login(username, password)

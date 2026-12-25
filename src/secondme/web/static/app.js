@@ -2746,12 +2746,12 @@ const mailCard = (m) => `<section class="card"><div class="card-head"><h2>Email 
     <div class="grid g3">${field("Sender email", `<input name="sender_email" type="email" required value="${esc(m.sender_email)}">`)}
       ${field("Username", `<input name="username" autocomplete="off" value="${esc(m.username)}">`)}
       ${field("Password", `<input name="password" type="password" autocomplete="new-password" placeholder="${m.has_password ? "saved" : ""}">`)}</div>
-    ${field("Who may register", `<input name="signup_domains" placeholder="company.com" value="${esc((m.signup_domains || []).join(", "))}">`,
-      "Email domains, separated by commas. Empty: nobody, admins add people.")}
+    ${field("Who can create an account", `<input name="signup_domains" placeholder="company.com" value="${esc((m.signup_domains || []).join(", "))}">`,
+      "The part after @, e.g. company.com. Empty: the sign-in page has no “Create an account” and only admins add people.")}
     ${m.public_url ? "" : `<p class="small" style="color:var(--warn)">Set PUBLIC_URL on the server: without it the mails can't contain a link.</p>`}
     <div class="row end">${m.configured ? `<button class="btn ghost danger" type="button" id="mail-clear">Remove</button>` : ""}<button class="btn primary" type="submit">Save</button></div></form>
   ${m.configured ? `<form class="card-body row" id="mail-test" style="border-top:1px solid var(--border)">
-    <input name="to" type="email" required value="${esc(session.user.email)}" style="flex:1;min-width:180px"><button class="btn" type="submit">Send test email</button></form>` : ""}</section>`;
+    <input name="to" type="email" required value="${esc(session.user.email)}" style="flex:1;min-width:180px"><button class="btn" type="submit">Send test email</button></form><div id="mail-cert"></div>` : ""}</section>`;
 
 // -- account: profile, access tokens, workspace members, admin
 pages.account = async () => {
@@ -2833,8 +2833,22 @@ pages.account = async () => {
     toast("Email server saved — now send a test email"); reload();
   }); });
   $("#mail-test")?.addEventListener("submit", (e) => { e.preventDefault(); busy(e.submitter, async () => {
-    await api("/admin/email/test", { method: "POST", body: { email: e.target.to.value } });
-    toast(`Test email sent to ${e.target.to.value}`);
+    const to = e.target.to.value, test = () => api("/admin/email/test", { method: "POST", body: { email: to } });
+    try { await test(); } catch (err) {
+      if (!/certificate isn't trusted/.test(err.message)) throw err;
+      const c = await api("/admin/email/certificate");
+      $("#mail-cert").innerHTML = `<div class="card-body stack" style="border-top:1px solid var(--border)">
+        <p><b>This email server uses its own certificate.</b> <span class="muted">SecondMe sends the password only after you trust it.</span></p>
+        <p class="small">Name: <code>${esc(c.subject)}</code><br>Valid until: ${esc(c.not_after.slice(0, 10))}<br>Fingerprint: <code style="word-break:break-all">${esc(c.sha256)}</code></p>
+        <div class="row end"><button class="btn primary" type="button">Trust this certificate</button></div></div>`;
+      $("#mail-cert button").onclick = (ev) => busy(ev.currentTarget, async () => {
+        await api("/admin/email/certificate", { method: "PUT", body: { pem: c.pem } });
+        $("#mail-cert").innerHTML = "";
+        await test(); toast(`Test email sent to ${to}`);
+      });
+      return;
+    }
+    toast(`Test email sent to ${to}`);
   }); });
   $("#mail-clear")?.addEventListener("click", (e) => {
     if (!confirm("Remove the email server? Nobody can register or reset a password then.")) return;

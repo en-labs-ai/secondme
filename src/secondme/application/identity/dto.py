@@ -43,6 +43,10 @@ class EmailAddressDTO(BaseModel):
     email: str = Field(min_length=3, max_length=320)
 
 
+class CertificateDTO(BaseModel):
+    pem: str = Field(max_length=20_000)
+
+
 class SetPasswordDTO(BaseModel):
     token: str = Field(max_length=4000)
     password: str = Field(min_length=8, max_length=200)

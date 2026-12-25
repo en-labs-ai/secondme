@@ -322,6 +322,14 @@ class IEmailService(ABC):
         """Remove it."""
 
     @abstractmethod
+    async def certificate(self) -> dict:
+        """The certificate the mail server shows, not trusted yet: {pem, subject, issuer, not_after, sha256, self_signed}."""
+
+    @abstractmethod
+    def trust(self, pem: str) -> None:
+        """Accept exactly this certificate from the mail server (ValueError when it isn't one)."""
+
+    @abstractmethod
     async def send(self, to: str, subject: str, text: str, button: str = "", url: str = "") -> None:
         """Send one mail (ValueError with a readable reason when that fails)."""
 
