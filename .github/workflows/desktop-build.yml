@@ -1,6 +1,9 @@
-# Builds the SecondMe desktop app on Windows, macOS and Linux.
-# corewishlib is checked out next to this repo (it is a local library);
-# set the COREWISHLIB_REPO variable if it lives somewhere else.
+# Builds installers for people who have no Python:
+#   SecondMe-Setup.exe   Windows 10 / 11
+#   secondme.deb         Ubuntu 22.04 or newer
+#
+# Push a tag (git tag v1.0.0 && git push origin v1.0.0): both files appear on the Releases page.
+# Actions > desktop-build > Run workflow: only builds them; download them at the bottom of the run's page.
 name: desktop-build
 
 on:
@@ -8,42 +11,82 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+  COREWISHLIB: corewishlib[fastapi,database,migrations,ai,ai-openai,auth,crypto,compression] @ git+https://github.com/en-labs-ai/corewishlib@v4.0.0
+
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  windows:
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: SecondMe
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.COREWISHLIB_REPO || 'ErdalNayir/corewishlib' }}
-          path: corewishlib_python
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Linux webview dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgirepository1.0-dev libcairo2-dev gir1.2-webkit2-4.1 python3-gi
       - name: Install
-        working-directory: SecondMe
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e "../corewishlib_python[fastapi,database,migrations,ai,ai-openai]"
-          pip install -e ".[dev,desktop]"
+        run: pip install "$env:COREWISHLIB" ".[dev,desktop]"
       - name: Test
-        working-directory: SecondMe
         run: pytest -q
-      - name: Build
-        working-directory: SecondMe
-        run: python packaging/build.py
-      - uses: actions/upload-artifact@v4
+      - name: Build the app
+        run: pyinstaller packaging/secondme.spec
+      - name: Build the installer
+        run: iscc "/DVersion=$($env:VERSION.TrimStart('v'))" packaging\windows-installer.iss
+      - name: Install it and check the installed app
+        run: |
+          Start-Process dist\SecondMe-Setup.exe -ArgumentList "/VERYSILENT" -Wait
+          python packaging\smoke_test.py "$env:LOCALAPPDATA\Programs\SecondMe\SecondMe.exe"
+      - uses: actions/upload-artifact@v7
         with:
-          name: SecondMe-${{ runner.os }}
-          path: |
-            SecondMe/dist/*.zip
-            SecondMe/dist/*.tar.gz
+          name: windows
+          path: dist/SecondMe-Setup.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04  # an app built here also runs on newer systems, but not the other way round
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        run: |
+          apt-get update
+          apt-get install -y git gcc pkg-config python3-pip libgirepository1.0-dev libcairo2-dev
+          pip3 install uv
+          uv venv --python 3.12
+          uv pip install "$COREWISHLIB" ".[dev,desktop]" "PyGObject<3.51"
+      - name: Test
+        run: .venv/bin/pytest -q
+      - name: Build the app
+        run: .venv/bin/pyinstaller packaging/secondme.spec
+      - name: Build the package
+        run: bash packaging/build_deb.sh "${VERSION#v}"
+      - name: Install it and check the installed app
+        run: |
+          apt-get install -y ./dist/secondme.deb xvfb
+          xvfb-run python3 packaging/smoke_test.py /opt/secondme/SecondMe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/secondme.deb
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish the release
+        # Uses the release if you already created it on GitHub, else creates it. Then adds the files.
+        run: |
+          gh release view "$VERSION" || gh release create "$VERSION" --title "SecondMe $VERSION" --generate-notes
+          gh release upload "$VERSION" SecondMe-Setup.exe secondme.deb --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

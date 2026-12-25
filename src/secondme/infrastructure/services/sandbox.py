@@ -162,7 +162,7 @@ class CodeRunner:
         """A Python with pandas / matplotlib / openpyxl (this app's, or one on the PATH)."""
         if self._python:
             return self._python
-        candidates = [] if getattr(sys, "frozen", False) else [sys.executable]
+        candidates = [sys.executable]  # the packaged app runs Python scripts too (packaging/launcher.py)
         candidates += [c for c in (shutil.which("python"), shutil.which("python3"), shutil.which("py")) if c]
         for candidate in candidates:
             check = f"import {', '.join(ANALYSIS_LIBS)}"

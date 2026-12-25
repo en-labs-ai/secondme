@@ -1,0 +1,2 @@
+# Linux runs this file: it needs Linux line endings, also in a Windows checkout.
+packaging/build_deb.sh text eol=lf

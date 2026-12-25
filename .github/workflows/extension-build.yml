@@ -1,0 +1,48 @@
+# Builds the VS Code extension as a ready-to-install file: secondme-code.vsix
+#
+# Push a tag (git tag extension-v1.0.0 && git push origin-new extension-v1.0.0): the file appears on
+# the Releases page. The version comes from the tag.
+# Actions > extension-build > Run workflow: only builds it; download it at the bottom of the run's page.
+name: extension-build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["extension-v*"]  # must not start with "v", that would also start desktop-build
+
+permissions:
+  contents: write  # to create the release
+
+jobs:
+  extension:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check the code for syntax errors
+        working-directory: vscode-extension
+        run: |
+          node --check extension.js
+          node --check media/chat.js
+      - name: Build the extension
+        working-directory: vscode-extension
+        # Without a tag the version is empty and the one in package.json is used.
+        run: npx --yes @vscode/vsce@3 package ${TAG:+"${TAG#extension-v}"} --no-git-tag-version --skip-license --allow-missing-repository --out ../secondme-code.vsix
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extension
+          path: secondme-code.vsix
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        # Uses the release if you already created it on GitHub, else creates it. Then adds the file.
+        # --latest=false: "Latest" on the Releases page stays with the desktop app.
+        run: |
+          gh release view "$TAG" || gh release create "$TAG" --title "SecondMe Code ${TAG#extension-v}" --notes "Install it in VS Code with Extensions > ... > Install from VSIX." --latest=false
+          gh release upload "$TAG" secondme-code.vsix --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

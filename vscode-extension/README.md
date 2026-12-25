@@ -96,13 +96,9 @@ Files that aren't UTF-8 are changed only when VS Code reads them correctly: set 
 
 ## Install
 
-It needs VS Code 1.106 or newer.
+Download `secondme-code.vsix` from the repo's Releases page, then in VS Code: Extensions > `...` > Install from VSIX.
 
-```
-cd vscode-extension
-npx @vscode/vsce package --skip-license --allow-missing-repository
-code --install-extension secondme-code-0.7.0.vsix
-```
+Pushing a tag such as `extension-v1.0.0` builds that file on GitHub (`.github/workflows/extension-build.yml`).
 
 To develop it, open this folder in VS Code and press F5. There is no build step: it is plain JavaScript.
 
