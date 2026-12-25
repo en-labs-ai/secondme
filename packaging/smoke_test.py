@@ -1,4 +1,4 @@
-"""Check a packaged SecondMe the way people use it: code runner, server, UI, MCP server, hooks and (Linux) the window.
+"""Check a packaged SecondMe the way people use it: code runner, server, UI, MCP server, hooks and the window.
 
     python packaging/smoke_test.py dist/SecondMe/SecondMe.exe
     xvfb-run python3 packaging/smoke_test.py /opt/secondme/SecondMe
@@ -100,16 +100,18 @@ def main() -> int:
         assert hook.returncode == 0 and hook.stdout and not hook.stderr, hook
         print("Claude Code hooks: ok")
 
-        if sys.platform == "linux":  # the window uses the system's GTK and WebKit
-            window = subprocess.Popen([program, "--port", str(PORT)], cwd=home, env=env)
+        window = subprocess.Popen([program, "--port", str(PORT)], cwd=home, env=env)
+        try:
             for _ in range(60):
                 if any("GET /static/styles.css" in log.read_text("utf-8") for log in (home / "logs").glob("*.log")):
                     break  # only the window asks for the style sheet
+                assert window.poll() is None, f"the window crashed with exit code {window.returncode}"
                 time.sleep(1)
             else:
                 raise AssertionError("the window did not load the page")
+        finally:
             window.kill()
-            print("window: ok")
+        print("window: ok")
     except Exception:
         for log in (home / "logs").glob("*"):
             print(log.read_text(encoding="utf-8", errors="replace")[-5000:])
