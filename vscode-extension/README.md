@@ -46,10 +46,8 @@ If you already ran `secondme-client login`, steps 2 and 3 aren't needed: the ser
 
 ## Install
 
-```
-cd vscode-extension
-npx @vscode/vsce package --skip-license --allow-missing-repository
-code --install-extension secondme-code-0.3.0.vsix
-```
+Download `secondme-code.vsix` from the repo's Releases page, then in VS Code: Extensions > `...` > Install from VSIX.
+
+Pushing a tag such as `extension-v0.5.0` builds that file on GitHub (`.github/workflows/extension-build.yml`).
 
 To develop it, open this folder in VS Code and press F5. There is no build step: it is plain JavaScript.
