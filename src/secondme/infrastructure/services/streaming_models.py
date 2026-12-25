@@ -2,7 +2,8 @@
 
 They are drop-in subclasses of corewishlib's OpenAIChatModel / AnthropicChatModel: `complete()` returns
 exactly the same ChatResponse (tool calls included), and only while `progress.streaming()` is on do the
-text pieces go out as progress events ("turn" when a new model turn starts, then "token" pieces).
+text pieces go out as progress events: "turn" when a new model turn starts, "thinking_token" pieces of what the
+model thinks (if it shows that; never part of the answer), then "token" pieces of its text.
 Everything else — checks, background runs, nested agents — calls the model silently, as before.
 """
 
@@ -17,6 +18,7 @@ from corewishlib.ai.providers.openai_compatible import _STOP_REASONS, PROVIDER a
 from corewishlib.ai.types import END_TURN, TOOL_USE, ChatResponse, Message, ToolCall, Usage
 
 from secondme.application.common import model_options, progress
+from secondme.infrastructure.services.thinking import ThinkSplitter, without_thinking
 
 
 class StreamingOpenAIChatModel(OpenAIChatModel):
@@ -24,7 +26,7 @@ class StreamingOpenAIChatModel(OpenAIChatModel):
 
     async def complete(self, messages, tools=(), system=None) -> ChatResponse:
         if not progress.is_streaming():
-            return await super().complete(messages, tools, system)
+            return _clean(await super().complete(messages, tools, system))
         converted = _to_openai_messages(messages, system)
         _add_images(messages, converted, _openai_image)
         params: dict[str, Any] = {"model": self.model, "messages": converted, "stream": True}
@@ -35,7 +37,7 @@ class StreamingOpenAIChatModel(OpenAIChatModel):
         params.update(self.request_params)
         stream = await self._open(params)
         progress.emit("turn")
-        text: list[str] = []
+        text = ThinkSplitter()
         calls: dict[int, dict] = {}
         finish, usage = None, Usage(0, 0)
         async for chunk in stream:
@@ -45,9 +47,11 @@ class StreamingOpenAIChatModel(OpenAIChatModel):
                 continue
             choice = chunk.choices[0]
             delta = choice.delta
+            thought = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)  # vLLM's names for it
+            if isinstance(thought, str):
+                progress.emit("thinking_token", thought)
             if getattr(delta, "content", None):
-                text.append(delta.content)
-                progress.emit("token", delta.content)
+                _emit(text.feed(delta.content))
             for call in getattr(delta, "tool_calls", None) or []:
                 entry = calls.setdefault(call.index, {"id": "", "name": "", "arguments": ""})
                 if call.id:
@@ -57,6 +61,7 @@ class StreamingOpenAIChatModel(OpenAIChatModel):
                     entry["arguments"] += call.function.arguments or ""
             if choice.finish_reason:
                 finish = choice.finish_reason
+        _emit(text.end())
         tool_calls: list[ToolCall] = []
         for entry in (calls[i] for i in sorted(calls)):
             try:
@@ -66,7 +71,7 @@ class StreamingOpenAIChatModel(OpenAIChatModel):
                 arguments, error = {}, f"Tool arguments were not valid JSON: {exc}"
             tool_calls.append(ToolCall(id=entry["id"], name=entry["name"], arguments=arguments if isinstance(arguments, dict) else {},
                                        error=error))
-        content = "".join(text)
+        content = text.answer
         message = Message.assistant(content, tool_calls)
         native: dict[str, Any] = {"role": "assistant", "content": content or None}
         if calls:
@@ -112,7 +117,7 @@ class StreamingAnthropicChatModel(AnthropicChatModel):
         if effort:
             params["output_config"] = {"effort": effort}
         if picked and picked != "off":  # picked by the person: let the model think (adaptive) at that depth
-            params["thinking"] = {"type": "adaptive"}
+            params["thinking"] = {"type": "adaptive", "display": "summarized"}  # without display its text comes empty
         params.update(self.request_params)
         progress.emit("turn")
         response = await self._stream(params)
@@ -136,8 +141,13 @@ class StreamingAnthropicChatModel(AnthropicChatModel):
                     if self.refusal_fallback else self.client.messages.stream(**params))
         try:
             async with streamer as stream:
-                async for piece in stream.text_stream:
-                    progress.emit("token", piece)
+                async for event in stream:
+                    if event.type != "content_block_delta":
+                        continue
+                    if event.delta.type == "text_delta":
+                        progress.emit("token", event.delta.text)
+                    elif event.delta.type == "thinking_delta" and event.delta.thinking:
+                        progress.emit("thinking_token", event.delta.thinking)
                 return await stream.get_final_message()
         except anthropic.BadRequestError:
             if "thinking" not in params:
@@ -145,6 +155,22 @@ class StreamingAnthropicChatModel(AnthropicChatModel):
             # an older model or a gateway without adaptive thinking / effort: ask again without them
             params = {k: v for k, v in params.items() if k not in ("thinking", "output_config")}
             return await self._stream(params)
+
+
+def _emit(events: list[tuple[str, str]]) -> None:
+    for kind, text in events:
+        progress.emit(kind, text)
+
+
+def _clean(response: ChatResponse) -> ChatResponse:
+    """An answer that wasn't streamed, without "<think>...</think>" (also in the copy that is sent back later)."""
+    message = response.message
+    if message.content and "</think>" in message.content:
+        message.content = without_thinking(message.content)
+        native = message.provider_data.get(OPENAI)
+        if isinstance(native, dict):
+            native["content"] = message.content or None
+    return response
 
 
 def _add_images(messages, converted: list[dict], to_block) -> None:

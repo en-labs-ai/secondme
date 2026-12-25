@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import sys
 
 from conftest import API, data
@@ -69,3 +70,61 @@ def test_prompt_hook_never_waits_for_the_server(monkeypatch):
     monkeypatch.setattr(background, "ensure_running", lambda url, wait=25.0: waits.append(wait) or False)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps({"prompt": "hi", "cwd": "x"}).encode())))
     assert hooks.main(["prompt"]) == 0 and waits == [0]
+
+
+def _taken(address="127.0.0.1"):
+    sock = socket.socket()
+    sock.bind((address, 0))
+    sock.listen()
+    return sock, sock.getsockname()[1]
+
+
+def _forget_app():
+    background.app_file().unlink(missing_ok=True)
+
+
+def test_a_taken_port_is_seen_and_the_next_free_one_is_kept(monkeypatch):
+    monkeypatch.setattr(background, "is_running", lambda url, timeout=1.0: False)
+    for address in ("127.0.0.1", "0.0.0.0"):
+        _forget_app()
+        other, wanted = _taken(address)
+        with other:
+            assert not background.port_free(wanted)
+            port = background.find_port(wanted)
+            assert port != wanted and background.port_free(port)
+            background.write_app(port)
+            assert background.find_port(wanted) == port
+        assert background.find_port(wanted) == port  # free again: SecondMe stays where the others know it
+        assert background.find_port(wanted, fixed=True) == wanted  # unless the person chose the port
+    _forget_app()
+
+
+def test_a_running_secondme_is_used_wherever_it_is(monkeypatch):
+    sock, port = _taken()
+    monkeypatch.setattr(background, "is_running", lambda url, timeout=1.0: url.endswith(f":{port}"))
+    with sock:
+        background.write_app(port)
+        assert background.find_port(8765, fixed=True) == port  # one server for one data folder
+        assert json.loads(background.app_file().read_text("utf-8"))["command"] == background.launch_command()
+    _forget_app()
+
+
+def test_clients_follow_a_local_server_to_its_new_port(monkeypatch):
+    from secondme.client import ApiClient, ClientConfig
+
+    background.write_app(8799)
+    up = {"http://127.0.0.1:8799"}
+    monkeypatch.setattr(background, "is_running", lambda url, timeout=1.0: url in up)
+    monkeypatch.setenv("SECONDME_SERVER", "http://127.0.0.1:8765/")
+    config = ClientConfig.load()
+    assert config.server == "http://127.0.0.1:8799"
+    assert background.ensure_running("http://127.0.0.1:8765") is True  # nothing is started
+    api = ApiClient(ClientConfig(server="http://127.0.0.1:8765", token="t"))
+    api.follow()
+    assert str(api._http.base_url).rstrip("/") == "http://127.0.0.1:8799"
+    up.add("http://127.0.0.1:8765")
+    assert ClientConfig.load().server == "http://127.0.0.1:8765"  # its own address answers: used
+    assert background.where_now("https://secondme.company.com") == "https://secondme.company.com"
+    _forget_app()
+    up.clear()
+    assert ClientConfig.load().server == "http://127.0.0.1:8765"

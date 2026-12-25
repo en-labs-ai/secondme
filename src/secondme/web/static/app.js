@@ -8,6 +8,8 @@ const view = $("#view");
 
 // ================================================================ icons (Lucide-style line icons)
 const ICONS = {
+  chev: '<path d="m9 5.5 6.5 6.5L9 18.5"/>',
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor"/>',
   home: '<path d="m3 9.5 9-7 9 7V20a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 20z"/><path d="M9.5 21.5V13h5v8.5"/>',
   chat: '<path d="M21 14.5a2 2 0 0 1-2 2H8l-5 4.5V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   memory: '<path d="m12 2.5 9.5 4.8-9.5 4.8-9.5-4.8z"/><path d="m2.5 16.7 9.5 4.8 9.5-4.8"/><path d="m2.5 12 9.5 4.8 9.5-4.8"/>',
@@ -61,15 +63,20 @@ const WS_KEY = "secondme.workspace";
 const savedWorkspace = () => { try { return localStorage.getItem(WS_KEY) || ""; } catch { return ""; } };
 const saveWorkspace = (id) => { try { id ? localStorage.setItem(WS_KEY, id) : localStorage.removeItem(WS_KEY); } catch { /* ignore */ } };
 
-async function api(path, { method = "GET", body, form } = {}) {
+let visit = 0;  // counts the pages the person opened (see route)
+/** Call SecondMe. A page that is still loading when the person opens another one never hears back,
+ *  so it can't draw over the new page; `keep` is for calls that don't belong to a page. */
+async function api(path, { method = "GET", body, form, signal, keep = method !== "GET" } = {}) {
+  const asked = visit;
   // X-Requested-With: CSRF guard for cookie sessions. X-Workspace: which workspace we act in.
-  const opts = { method, headers: { "X-Requested-With": "secondme" } };
+  const opts = { method, signal, headers: { "X-Requested-With": "secondme" } };
   if (savedWorkspace()) opts.headers["X-Workspace"] = savedWorkspace();
   if (form) opts.body = form;
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
   const res = await fetch(API + path, opts);
   const json = await res.json().catch(() => ({}));
   if (res.status === 401 && !path.startsWith("/auth/")) { showAuth(); throw new Error("Please sign in"); }
+  if (!keep && asked !== visit) return new Promise(() => {});
   if (!res.ok || json.success === false) {
     let detail = json.detail ?? json.message ?? res.statusText;
     if (Array.isArray(json.errors)) detail = json.errors.map((e) => `${e.field || e.loc?.join(".") || ""}: ${e.message || e.msg}`).join("; ");
@@ -124,7 +131,7 @@ function drawNotifications() {
 }
 async function pollNotifications() {
   let r;
-  try { r = await api("/notifications?limit=30"); } catch { return; }
+  try { r = await api("/notifications?limit=30", { keep: true }); } catch { return; }
   for (const n of r.items) {
     // pop up what arrived since the app opened (not the backlog)
     if (notif.started && !notif.known.has(n.id) && !n.read_at) alarmToast(n);
@@ -355,15 +362,15 @@ $("#sidebar").innerHTML = `
     <button class="bell" id="bell" title="Notifications" aria-label="Notifications">${icon("bell")}<span class="bell-n" id="bell-n" hidden></span></button></div>
   <div class="notif-panel card" id="notif-panel" hidden></div>
   <select id="ws-switch" class="ws-switch" title="Workspace"></select>
-  <button class="search-btn" id="open-palette">${icon("search", "sm")}<span>Search or capture…</span><kbd>Ctrl K</kbd></button>
-  ${NAV.map(([label, items]) => `${label ? `<div class="nav-label">${label}</div>` : ""}<nav class="nav">${items.map(([route, ic, text]) =>
-    `<a href="#/${route}" data-route="${route}">${icon(ic)}<span>${text}</span></a>`).join("")}</nav>`).join("")}
+  <button class="search-btn" id="open-palette">${icon("search", "sm")}<span>Search or save…</span><kbd>Ctrl K</kbd></button>
+  <div class="nav-scroll">${NAV.map(([label, items]) => `${label ? `<div class="nav-label">${label}</div>` : ""}<nav class="nav">${items.map(([route, ic, text]) =>
+    `<a href="#/${route}" data-route="${route}">${icon(ic)}<span>${text}</span></a>`).join("")}</nav>`).join("")}</div>
   <div class="side-foot"><a class="model-status" id="ai-status" href="#/settings"><span class="dot"></span><span class="txt">…</span></a>
     <a class="model-status" id="me-link" href="#/account"></a></div>`;
 
 async function refreshStatus() {
   try {
-    const st = (await api("/settings")).status;
+    const st = (await api("/settings", { keep: true })).status;
     const extra = st.providers.length > 1 ? ` +${st.providers.length - 1}` : "";
     $("#ai-status").innerHTML = `<span class="dot ${st.online ? "on" : ""}"></span><span class="txt">${
       st.online ? `${esc(st.provider)} · ${esc(st.model)}${extra}` : "Offline — add a model"}</span>`;
@@ -544,7 +551,10 @@ pages.home = async () => {
 };
 
 // -- ask brain
-const chatState = { conversationId: null, messages: [] };
+// Lives outside the page: an answer goes on while another page is open.
+// running: { abort, answer } while one is written; waiting: messages written meanwhile; draft: the text in the box
+const chatState = { conversationId: null, messages: [], running: null, waiting: [], draft: "" };
+let drawChat = () => {}, drawAnswer = () => {};  // set by the page: everything / only the answer being written
 /** Friendly names for what the brain is doing. */
 const STEP_NAMES = {
   web_search: "Searching the web", read_url: "Reading a web page", search_knowledge: "Searching your library",
@@ -561,26 +571,49 @@ const STEP_NAMES = {
   create_image: "Creating a picture", image_search: "Searching for pictures",
 };
 const stepName = (tool) => STEP_NAMES[tool] || (tool.includes("__") ? `Using ${tool.replace("__", " › ")}` : tool.replace(/_/g, " "));
-/** Fold one live event into the pending answer's step list. */
-function applyStep(m, ev) {
+/** Everything that was still going on is done. */
+const settle = (steps, tools = false) => steps.filter((x) => x.state === "run" && (tools || !x.tool)).forEach((x) => {
+  x.state = "ok";
+  if (x.kind === "thought") x.seconds = Math.max(1, Math.round((Date.now() - x.since) / 1000));
+});
+/** Fold one live event into the answer being written: its text, and the steps before it in the order they happened. */
+function applyEvent(m, ev) {
   const steps = m.steps;
-  if (ev.kind === "tool_start") steps.push({ text: stepName(ev.tool), detail: ev.message, tool: ev.tool, state: "run" });
+  const thought = (text) => {
+    let last = steps[steps.length - 1];
+    if (last?.kind !== "thought" || last.state !== "run") { settle(steps); steps.push(last = { kind: "thought", state: "run", text: "", since: Date.now() }); }
+    last.text += text;
+  };
+  const keepText = () => { if (m.text.trim()) steps.push({ kind: "note", state: "ok", text: m.text }); m.text = ""; };
+  if (ev.kind === "token") { settle(steps); m.text += ev.message; }
+  else if (ev.kind === "thinking_token") thought(ev.message);
+  else if (ev.kind === "thought") { if (m.text.trim()) thought(m.text); m.text = ""; }  // what was written so far turned out to be thinking
+  else if (ev.kind === "turn") keepText();  // the model starts writing again
+  else if (ev.kind === "tool_start") {
+    keepText(); settle(steps);
+    steps.push({ text: stepName(ev.tool), detail: ev.message, tool: ev.tool, state: "run" });
+  }
   else if (ev.kind === "tool_done") {
     const step = [...steps].reverse().find((x) => x.tool === ev.tool && x.state === "run");
     if (step) { step.state = ev.ok === false ? "err" : "ok"; if (ev.ok === false) step.detail = ev.message; }
   } else if (ev.message) {
-    steps.filter((x) => x.state === "run" && !x.tool).forEach((x) => { x.state = "ok"; });
+    settle(steps);
+    if (ev.kind === "review" && ev.message.startsWith("Fixing")) m.text = "";  // the answer is written again
     steps.push({ text: ev.message, state: "run", kind: ev.kind });
   }
 }
-const stepsHtml = (steps) => steps.map((x) => `<div class="step ${x.state}">${x.state === "run" ? `<span class="spin"></span>`
+const thoughtName = (x) => (x.state === "run" ? "Thinking…" : `Thought for ${x.seconds} s`);
+const stepsHtml = (steps) => steps.map((x, i) => x.kind === "thought"
+  ? `<details class="thought ${x.state}" data-step="${i}" ${x.open ?? x.state === "run" ? "open" : ""}><summary>${
+    x.state === "run" ? `<span class="spin"></span>` : icon("chev", "sm")}${thoughtName(x)}</summary><div class="thought-text">${esc(x.text.trim())}</div></details>`
+  : x.kind === "note" ? `<div class="prose note">${md(x.text)}</div>` : `<div class="step ${x.state}">${x.state === "run" ? `<span class="spin"></span>`
   : icon(x.state === "err" ? "x" : "check", "sm")}<span>${esc(x.text)}${x.detail ? ` <span class="muted">· ${esc(String(x.detail).slice(0, 90))}</span>` : ""}</span></div>`).join("");
-/** POST /brain/chat/stream: calls onEvent for each live step, resolves with the final answer. */
-async function streamChat(body, onEvent) {
+/** POST /brain/chat/stream: calls onEvent for the start and each live step, resolves with the final answer. */
+async function streamChat(body, onEvent, signal) {
   const headers = { "Content-Type": "application/json", "X-Requested-With": "secondme" };
   const ws = savedWorkspace();
   if (ws) headers["X-Workspace"] = ws;
-  const res = await fetch(API + "/brain/chat/stream", { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
+  const res = await fetch(API + "/brain/chat/stream", { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin", signal });
   if (!res.ok || !res.body) throw new Error(`stream unavailable (${res.status})`);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -595,13 +628,57 @@ async function streamChat(body, onEvent) {
       const line = chunk.split("\n").find((l) => l.startsWith("data: "));
       if (!line) continue;
       const ev = JSON.parse(line.slice(6));
-      if (ev.type === "progress") onEvent(ev);
+      if (ev.type === "progress" || ev.type === "start") onEvent(ev);
       else if (ev.type === "done") return ev.data;
       else if (ev.type === "error") { const err = new Error(ev.message); err.status = ev.status; throw err; }
     }
   }
-  throw new Error("The answer stream ended early");
+  throw new Error("The connection to SecondMe was lost");
 }
+/** Send a message. The answer is written into its own bubble, whatever page or chat is open when it arrives. */
+async function askBrain(text, web) {
+  const messages = chatState.messages;
+  const answer = { role: "bot", pending: true, steps: [], text: "" };
+  const run = { abort: new AbortController(), answer };
+  const sameChat = () => chatState.messages === messages;  // not after "New chat"
+  messages.push({ role: "user", text }, answer);
+  chatState.running = run;
+  drawChat(true);
+  let heard = false, frame = 0;
+  try {
+    const body = { message: text, conversation_id: chatState.conversationId, web };
+    const onEvent = (ev) => {
+      heard = true;
+      if (ev.type === "start") { if (sameChat()) chatState.conversationId = ev.conversation_id; return; }
+      applyEvent(answer, ev);
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (answer.pending && sameChat()) drawAnswer(); });
+    };
+    const r = await streamChat(body, onEvent, run.abort.signal).catch((err) => {
+      // Ask again without streaming only if SecondMe never got the message: a second run would do the work twice.
+      if (err.status || heard || run.abort.signal.aborted) throw err;
+      return api("/brain/chat", { method: "POST", body, signal: run.abort.signal });
+    });
+    if (sameChat()) chatState.conversationId = r.conversation_id;
+    Object.assign(answer, { text: r.answer, calls: r.tool_calls, skills: r.matched_skills, sources: r.sources,
+      webError: r.web_error, review: r.review, images: r.images });
+  } catch (err) {
+    if (run.abort.signal.aborted) answer.stopped = true; else answer.failed = err.message;
+  }
+  answer.pending = false;
+  settle(answer.steps, true);
+  if (chatState.running === run) chatState.running = null;
+  if (!sameChat()) return;
+  if (answer.stopped || answer.failed) {  // the messages that waited go back into the box
+    chatState.draft = [...chatState.waiting.map((w) => w.text), chatState.draft].filter((t) => t.trim()).join("\n\n");
+    chatState.waiting = [];
+  }
+  const next = chatState.waiting.shift();
+  if (next) askBrain(next.text, next.web); else drawChat();
+}
+const stopAnswer = () => chatState.running?.abort.abort();
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !e.defaultPrevented && chatState.running && current.route === "brain") { e.preventDefault(); stopAnswer(); }
+});
 const parseJson = (text) => { try { return JSON.parse(text); } catch { return null; } };
 /** Players for media an answer talks about: YouTube, Vimeo, Spotify, and maps for places (at most 4).
  * Embeds need to say which site they are on (YouTube error 153 otherwise) while SecondMe's pages send no
@@ -676,7 +753,7 @@ pages.brain = async () => {
         <button class="btn ghost icon web-toggle" id="web" type="button" aria-pressed="false"
           title="Search the web before answering (people, companies, news, anything recent)">${icon("globe")}</button>
         <textarea id="ask" rows="1" placeholder="Ask about your tools, memories, or hand work to a team…"></textarea>
-        <button class="btn primary" id="send" title="Send">${icon("up")}</button></div>
+        <button class="btn primary" id="send" title="Send" aria-label="Send">${icon("up")}</button></div>
       <div class="composer-hint" id="composer-hint"></div>
     </div></div>`;
   const msgs = $("#msgs");
@@ -688,17 +765,23 @@ pages.brain = async () => {
   ];
   const avatar = `<div class="avatar">${TILE}</div>`;
   const botHtml = (m) => {
-    if (m.pending) return `<div class="msg-bot">${avatar}<div class="live"><div class="steps" id="live-steps">${stepsHtml(m.steps || [])}</div>
-      <div class="prose writing" id="live-text">${m.text ? md(m.text) : ""}</div>
-      <div class="thinking" id="live-dots" ${m.text ? "hidden" : ""}><i></i><i></i><i></i></div></div></div>`;
+    if (m.pending) return `<div class="msg-bot">${avatar}<div class="live"><div class="steps" id="live-steps"></div>
+      <div class="prose writing" id="live-text"></div>
+      <div class="thinking" id="live-dots"><i></i><i></i><i></i></div></div></div>`;  // filled by drawAnswer
     const calls = (m.calls || []).map((c) => `<details class="tool"><summary>${icon(c.is_error ? "x" : "terminal", "sm")}<b>${esc(c.name)}</b>
       <span>${esc(JSON.stringify(c.arguments)).slice(0, 90)}</span></summary><pre>${esc(c.result)}</pre></details>`).join("");
     const skills = m.skills?.length ? `<div class="row" style="margin-bottom:8px"><span class="badge accent">${icon("zap")}${m.skills.map(esc).join(", ")}</span></div>` : "";
     const sources = m.sources?.length ? `<div class="sources">${icon("globe", "sm")}<span>Sources</span>${m.sources.map((x) =>
       `<a href="${esc(x.url)}" target="_blank" rel="noopener" title="${esc(x.url)}">[${x.n}] ${esc(x.title || host(x.url))}</a>`).join("")}</div>` : "";
     const webErr = m.webError ? `<div class="sources err">${icon("globe", "sm")}<span>${esc(m.webError)}</span></div>` : "";
-    const stepsDone = m.steps?.length ? `<details class="steps-done"><summary>${icon("check", "sm")}${m.steps.length} step${m.steps.length > 1 ? "s" : ""}: ${esc(m.steps.map((x) => x.text).slice(0, 3).join(" · ")).slice(0, 120)}</summary>
-      <div class="steps">${stepsHtml(m.steps.map((x) => ({ ...x, state: x.state === "run" ? "ok" : x.state })))}</div></details>` : "";
+    const steps = (m.steps || []).filter((x) => x.kind !== "thinking");  // "Understanding your request" says nothing afterwards
+    const work = steps.filter((x) => !["thought", "note"].includes(x.kind));
+    const stepsDone = steps.length ? `<details class="steps-done"><summary>${icon("chev", "sm")}<span>${esc((work.length
+      ? `${work.length} step${work.length > 1 ? "s" : ""}: ${work.map((x) => x.text).slice(0, 3).join(" · ")}`
+      : steps.filter((x) => x.kind === "thought").map(thoughtName)[0] || "Steps").slice(0, 120))}</span></summary>
+      <div class="steps">${stepsHtml(steps)}</div></details>` : "";
+    const ended = m.stopped ? `<div class="ended">${icon("stop", "sm")}Stopped</div>`
+      : m.failed ? `<div class="ended err">${icon("x", "sm")}Something went wrong: ${esc(m.failed)}</div>` : "";
     const checked = m.review?.fixed
       ? `<div class="checked fixed" title="${esc((m.review.issues || []).join("\n"))}">${icon("shield", "sm")}Corrected after a check: ${esc((m.review.issues || []).join(" · ")).slice(0, 220)}</div>`
       : m.review?.checked ? `<div class="checked">${icon("check", "sm")}Checked against the tool results</div>` : "";
@@ -720,20 +803,49 @@ pages.brain = async () => {
     const gallery = m.images?.length ? `<div class="gallery">${m.images.map((im) => `<a href="${esc(im.source || im.image)}" target="_blank"
       rel="noopener" title="${esc(im.title)}"><img src="${esc(im.image)}" alt="${esc(im.title)}" loading="lazy" referrerpolicy="no-referrer"
       ${im.thumbnail ? `data-fallback="${esc(im.thumbnail)}"` : ""} onerror="if (this.dataset.fallback) { this.src = this.dataset.fallback; delete this.dataset.fallback; } else this.parentNode.remove()"></a>`).join("")}</div>` : "";
-    return `<div class="msg-bot">${avatar}<div>${skills}${calls ? `<div class="tool-calls">${calls}</div>` : ""}<div class="prose">${md(m.text)}</div>${gallery}${videos}${actions}${sources}${webErr}${checked}${stepsDone}${copy}</div></div>`;
+    return `<div class="msg-bot">${avatar}<div>${stepsDone}${skills}${calls ? `<div class="tool-calls">${calls}</div>` : ""}<div class="prose">${md(m.text)}</div>${ended}${gallery}${videos}${actions}${sources}${webErr}${checked}${m.text ? copy : ""}</div></div>`;
   };
-  const render = () => {
+  drawChat = (toEnd = false) => {
+    if (!msgs.isConnected) return;  // another page is open; coming back draws it all
+    const sc = $("#scroll");
+    toEnd = toEnd || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;  // stay where the person scrolled to
     msgs.innerHTML = chatState.messages.length
       ? chatState.messages.map((m) => (m.role === "user" ? `<div class="msg-user">${esc(m.text)}</div>` : botHtml(m))).join("")
+        + chatState.waiting.map((w, i) => `<div class="msg-user waiting">${esc(w.text)}<div class="meta">Sent when this answer is done
+          <button class="btn ghost sm" data-unwait="${i}">Take back</button></div></div>`).join("")
       : `<div class="hero"><div class="echo">${TILE}</div><h1>What do you want to know?</h1><p>Your saved tools, memories, skills and teams — one question away.</p>
          <div class="suggest">${SUGGEST.map(([q, s]) => `<button data-s="${esc(q)}">${esc(q)}<span>${esc(s)}</span></button>`).join("")}</div></div>`;
-    $("#scroll").scrollTop = $("#scroll").scrollHeight;
+    if (chatState.running) drawAnswer();
+    drawComposer();
+    if (toEnd) sc.scrollTop = sc.scrollHeight;
     $$("[data-follow]:not([data-following])", msgs).forEach((card) => {
       card.dataset.following = "1";
       followJob(card.dataset.follow, $("[data-live]", card));
     });
   };
-  const grow = () => { const a = $("#ask"); a.style.height = "auto"; a.style.height = Math.min(a.scrollHeight, 200) + "px"; };
+  drawAnswer = () => {
+    const live = $("#live-steps", msgs), m = chatState.running?.answer;
+    if (!msgs.isConnected || !live || !m) return;
+    const sc = $("#scroll"), follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;  // unless you scrolled up
+    // Only what changed: a step that is redrawn on every word can't be clicked.
+    const key = m.steps.map((x) => (x.kind === "thought" ? x.state : x.state + x.text + (x.detail || ""))).join("|");
+    if (live.dataset.key !== key) { live.dataset.key = key; live.innerHTML = stepsHtml(m.steps); }
+    const thought = $(".thought.run .thought-text", live);
+    if (thought) { thought.textContent = m.steps[m.steps.length - 1].text.trim(); thought.scrollTop = thought.scrollHeight; }
+    $("#live-text", msgs).innerHTML = m.text ? md(m.text) : "";
+    $("#live-dots", msgs).hidden = Boolean(m.text) || Boolean(thought);
+    if (follow) sc.scrollTop = sc.scrollHeight;
+  };
+  // While an answer is written the button stops it; with text in the box it sends that text next.
+  const stops = () => chatState.running && !$("#ask").value.trim() && !attached.length;
+  const drawComposer = () => {
+    const a = $("#ask"), b = $("#send"), label = stops() ? "Stop (Esc)" : chatState.running ? "Send when this answer is done" : "Send";
+    if (a.value !== chatState.draft) a.value = chatState.draft;
+    a.placeholder = chatState.running ? "Write your next message — Esc stops the answer" : "Ask about your tools, memories, or hand work to a team…";
+    a.style.height = "auto"; a.style.height = Math.min(a.scrollHeight, 200) + "px";
+    if (b.title !== label) { b.title = label; b.setAttribute("aria-label", label); b.innerHTML = icon(stops() ? "stop" : "up"); }
+  };
+  const setDraft = (text) => { chatState.draft = text; drawComposer(); };
   // Web mode: SecondMe searches the web and reads the top pages before the model answers.
   let webOn = (() => { try { return localStorage.getItem("secondme.web") === "1"; } catch { return false; } })();
   const drawWeb = () => {
@@ -748,6 +860,7 @@ pages.brain = async () => {
   // Attachments: uploaded to your file folder; the brain reads / analyses them (run_python, read_file).
   let attached = [];
   const drawAttached = () => {
+    drawComposer();
     $("#attachments").innerHTML = attached.map((f, i) => `<span class="chip">${icon("note", "sm")}${esc(f.name)}
       <button type="button" class="btn ghost icon sm" data-unattach="${i}" title="Remove">${icon("x", "sm")}</button></span>`).join("");
   };
@@ -769,50 +882,16 @@ pages.brain = async () => {
   chatEl.addEventListener("dragover", (e) => { e.preventDefault(); chatEl.classList.add("dropping"); });
   chatEl.addEventListener("dragleave", () => chatEl.classList.remove("dropping"));
   chatEl.addEventListener("drop", (e) => { e.preventDefault(); chatEl.classList.remove("dropping"); upload(e.dataTransfer.files); });
-  const send = async () => {
+  const send = () => {
+    if (stops()) { stopAnswer(); return; }
     let text = $("#ask").value.trim();
     if (!text && !attached.length) return;
     if (attached.length) {
       text = `${text || "Look at these files."}\n\n[Attached files: ${attached.map((f) => f.name).join(", ")}]`;
       attached = []; drawAttached();
     }
-    $("#ask").value = ""; grow();
-    const pending = { role: "bot", pending: true, steps: [] };
-    chatState.messages.push({ role: "user", text }, pending);
-    render();
-    const body = { message: text, conversation_id: chatState.conversationId, web: webOn };
-    try {
-      let r;
-      try {
-        let frame = 0;
-        const drawText = () => {
-          frame = 0;
-          const el = $("#live-text");
-          if (el) el.innerHTML = md(pending.text || "");
-          const dots = $("#live-dots");
-          if (dots) dots.hidden = Boolean(pending.text);
-          const sc = $("#scroll");
-          if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;  // follow, unless you scrolled up
-        };
-        r = await streamChat(body, (ev) => {
-          if (ev.kind === "turn") { pending.text = ""; if (!frame) frame = requestAnimationFrame(drawText); return; }
-          if (ev.kind === "token") { pending.text = (pending.text || "") + ev.message; if (!frame) frame = requestAnimationFrame(drawText); return; }
-          applyStep(pending, ev);
-          const live = $("#live-steps");
-          if (live) { live.innerHTML = stepsHtml(pending.steps); }
-          if (ev.kind === "review" && String(ev.message).startsWith("Fixing")) { pending.text = ""; drawText(); }
-        });
-      } catch (err) {
-        if (err.status) throw err;  // a real error from the brain (e.g. the model is down)
-        r = await api("/brain/chat", { method: "POST", body });  // no streaming: plain request
-      }
-      chatState.conversationId = r.conversation_id;
-      chatState.messages[chatState.messages.length - 1] = { role: "bot", text: r.answer, calls: r.tool_calls, skills: r.matched_skills,
-        sources: r.sources, webError: r.web_error, review: r.review, steps: pending.steps, images: r.images };
-    } catch (err) {
-      chatState.messages[chatState.messages.length - 1] = { role: "bot", text: "Something went wrong: " + err.message };
-    }
-    render();
+    setDraft("");
+    if (chatState.running) { chatState.waiting.push({ text, web: webOn }); drawChat(true); } else askBrain(text, webOn);
   };
   msgs.onclick = async (e) => {
     const c = e.target.closest("[data-copy-msg]");
@@ -823,13 +902,25 @@ pages.brain = async () => {
     }
     const d = e.target.closest("[data-decide]");
     if (d) { decideApproval(d); return; }
-    const b = e.target.closest("[data-s]"); if (b) { $("#ask").value = b.dataset.s; send(); }
+    const b = e.target.closest("[data-s]"); if (b) { setDraft(b.dataset.s); send(); return; }
+    const w = e.target.closest("[data-unwait]");
+    if (w) { const [back] = chatState.waiting.splice(Number(w.dataset.unwait), 1); setDraft([chatState.draft, back.text].filter(Boolean).join("\n\n")); drawChat(); $("#ask").focus(); return; }
+    const t = e.target.closest("#live-steps .thought > summary");  // keep it open or closed while the text goes on
+    if (t) { const i = Number(t.parentNode.dataset.step); chatState.running.answer.steps[i].open = !t.parentNode.open; }
   };
   $("#send").onclick = send;
-  $("#ask").oninput = grow;
-  $("#ask").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } };
-  $("#new-chat").onclick = () => { chatState.conversationId = null; chatState.messages = []; render(); };
-  render();
+  $("#ask").oninput = () => setDraft($("#ask").value);
+  $("#ask").onkeydown = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (!stops()) send();  // Enter on an empty box must not stop the answer
+  };
+  $("#new-chat").onclick = () => {
+    stopAnswer();
+    Object.assign(chatState, { conversationId: null, messages: [], running: null, waiting: [] });
+    drawChat(); $("#ask").focus();
+  };
+  drawChat(true);
   $("#ask").focus();
   api("/approvals").then((r) => {
     if (!r.items.length) return;
@@ -841,7 +932,7 @@ pages.brain = async () => {
     $("#scroll").prepend(bar);
   }).catch(() => {});
   const queued = sessionStorage.getItem("secondme.ask");
-  if (queued) { sessionStorage.removeItem("secondme.ask"); $("#ask").value = queued; grow(); }
+  if (queued) { sessionStorage.removeItem("secondme.ask"); setDraft(queued); }
 };
 
 // -- memory
@@ -1013,7 +1104,7 @@ function startGraph(canvas, graph) {
     return node;
   });
   const edges = graph.edges.map((e) => ({ s: index.get(e.source), t: index.get(e.target) })).filter((e) => e.s && e.t);
-  let alpha = 1, scale = 1, ox = 0, oy = 0, hover = null, drag = null, pan = null, selected = null, moved = false;
+  let alpha = 1, scale = 1, ox = 0, oy = 0, hover = null, drag = null, pan = null, selected = null, moved = false, touched = false;
 
   const resize = () => {
     const dpr = window.devicePixelRatio || 1, rect = canvas.getBoundingClientRect();
@@ -1065,10 +1156,10 @@ function startGraph(canvas, graph) {
       ctx.fillStyle = colors[n.type] || colors.url;
       ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill();
       if (n === focus) { ctx.strokeStyle = colors[n.type]; ctx.lineWidth = 2 / scale; ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3, 0, Math.PI * 2); ctx.stroke(); ctx.lineWidth = 1 / scale; }
-      const label = n.type === "project" || n.type === "skill" || (n.type === "tag" && scale > 0.8) || n === focus || near.has(n) || scale > 1.7;
+      const label = n.type === "project" || n.type === "skill" || (n.type === "tag" && (scale > 0.8 || nodes.length < 60)) || n === focus || near.has(n) || scale > 1.7;
       if (label) {
         ctx.fillStyle = color(n.type === "tag" ? "--muted" : "--text");
-        ctx.font = `${n.type === "project" ? 600 : 400} ${(n.type === "project" ? 12.5 : 11) / Math.max(scale, 0.7)}px Inter, Segoe UI, system-ui`;
+        ctx.font = `${n.type === "project" ? 600 : 400} ${(n.type === "project" ? 12.5 : 11) / Math.max(scale, 0.4)}px Inter, Segoe UI, system-ui`;
         const text = n.label.length > 38 ? n.label.slice(0, 37) + "…" : n.label;
         ctx.fillText(text, n.x + n.r + 4, n.y + 4);
       }
@@ -1077,9 +1168,17 @@ function startGraph(canvas, graph) {
   };
 
   function up() { if (drag && !moved) select(drag); if (pan && !moved) select(null); drag = null; pan = null; }
+  const fit = () => {  // the whole map in sight, above the legend, until the person moves or zooms it
+    const w = canvas.clientWidth, h = canvas.clientHeight - 40;
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const n of nodes) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); }
+    scale = Math.min(1, Math.max(0.2, Math.min((w - 180) / (x1 - x0 || 1), (h - 60) / (y1 - y0 || 1))));
+    ox = (w - 100) / 2 - ((x0 + x1) / 2) * scale; oy = h / 2 - ((y0 + y1) / 2) * scale;
+  };
   const loop = () => {
     if (!document.body.contains(canvas)) { window.removeEventListener("resize", resize); window.removeEventListener("mouseup", up); return; }
     if (alpha > 0) step();
+    if (!touched) fit();
     draw();
     requestAnimationFrame(loop);
   };
@@ -1087,7 +1186,7 @@ function startGraph(canvas, graph) {
 
   const toWorld = (e) => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left - ox) / scale, y: (e.clientY - r.top - oy) / scale }; };
   const hit = (p) => { for (let i = nodes.length - 1; i >= 0; i--) { const n = nodes[i]; if ((n.x - p.x) ** 2 + (n.y - p.y) ** 2 <= (n.r + 4) ** 2) return n; } return null; };
-  canvas.onmousedown = (e) => { moved = false; const n = hit(toWorld(e)); if (n) { drag = n; alpha = Math.max(alpha, 0.3); } else pan = { x: e.clientX - ox, y: e.clientY - oy }; };
+  canvas.onmousedown = (e) => { moved = false; touched = true; const n = hit(toWorld(e)); if (n) { drag = n; alpha = Math.max(alpha, 0.3); } else pan = { x: e.clientX - ox, y: e.clientY - oy }; };
   canvas.onmousemove = (e) => {
     const p = toWorld(e);
     if (drag) { drag.x = p.x; drag.y = p.y; moved = true; return; }
@@ -1096,12 +1195,12 @@ function startGraph(canvas, graph) {
   };
   window.addEventListener("mouseup", up);
   canvas.onwheel = (e) => {
-    e.preventDefault();
+    e.preventDefault(); touched = true;
     const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
     const next = Math.min(4, Math.max(0.2, scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
     ox = mx - ((mx - ox) * next) / scale; oy = my - ((my - oy) * next) / scale; scale = next;
   };
-  $("#relayout").onclick = () => { nodes.forEach((n) => { n.x = (Math.random() - 0.5) * 400; n.y = (Math.random() - 0.5) * 400; }); alpha = 1; };
+  $("#relayout").onclick = () => { nodes.forEach((n) => { n.x = (Math.random() - 0.5) * 400; n.y = (Math.random() - 0.5) * 400; }); alpha = 1; touched = false; };
 
   function select(n) {
     selected = n;
@@ -1967,7 +2066,7 @@ function openPalette() {
     if (e.key === "ArrowDown") { active = Math.min(active + 1, options.length - 1); render(); e.preventDefault(); }
     else if (e.key === "ArrowUp") { active = Math.max(active - 1, 0); render(); e.preventDefault(); }
     else if (e.key === "Enter") { const o = options[active]; close(); o?.run(); }
-    else if (e.key === "Escape") close();
+    else if (e.key === "Escape") { close(); e.preventDefault(); }
   };
   list.onclick = (e) => { const el = e.target.closest("[data-i]"); if (el) { close(); options[Number(el.dataset.i)].run(); } };
   overlay.onclick = (e) => { if (e.target === overlay) close(); };
@@ -2517,17 +2616,18 @@ const current = { route: "home" };
 async function route() {
   const [path, query] = (location.hash.slice(2) || "home").split("?");
   const name = pages[path] ? path : "home";
+  const mine = ++visit;
   current.route = name;
   view.onclick = null;
   $$(".nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === name));
   try { await pages[name](new URLSearchParams(query || "")); }
-  catch (err) { view.innerHTML = `<div class="page">${empty("Something went wrong", esc(err.message))}</div>`; }
-  view.focus({ preventScroll: true });
+  catch (err) { if (mine === visit) view.innerHTML = `<div class="page">${empty("Something went wrong", esc(err.message))}</div>`; }
+  if (mine === visit && !view.contains(document.activeElement)) view.focus({ preventScroll: true });  // the page may have picked a field
 }
 window.addEventListener("hashchange", route);
 async function boot() {
   try {
-    const me = await api("/auth/me");
+    const me = await api("/auth/me", { keep: true });
     session.user = me.user; session.workspaces = me.workspaces; session.workspace = me.workspace;
   } catch (err) {
     if (savedWorkspace() && /member/i.test(err.message)) { saveWorkspace(""); return boot(); }  // stale workspace
@@ -2675,4 +2775,6 @@ pages.account = async () => {
   };
 };
 
+// A page redraws itself after a save. Not when the person has opened another page meanwhile.
+for (const [name, draw] of Object.entries(pages)) pages[name] = async (params) => { if (current.route === name) await draw(params); };
 boot();

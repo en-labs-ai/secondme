@@ -1,10 +1,19 @@
 """Chat with web search: SecondMe searches and reads pages first, the answer comes with sources."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from corewishlib.ai import Message
+from corewishlib.ai.types import END_TURN, ChatResponse
+
 from conftest import API, data
+from secondme.api.routes.brain.chat_stream import chat_stream
+from secondme.application.brain.dto import ChatDTO
+from secondme.application.common import progress
+from secondme.application.common.scope import use_scope
 
 
 class FakeWeb:
@@ -94,3 +103,52 @@ def test_chat_streams_live_steps(client, web):
     assert kinds[0] == "thinking" and "web" in kinds
     assert any("Searching the web" in e.get("message", "") for e in events if e["type"] == "progress")
     assert events[-1]["type"] == "done" and events[-1]["data"]["sources"]
+
+
+class SlowModel:
+    """Writes until it is stopped; answers the next message normally. Keeps what it was sent."""
+
+    def __init__(self, fails=False):
+        self.fails, self.stopped, self.seen = fails, False, []
+
+    async def complete(self, messages, tools=(), system=None):
+        self.seen.append([m.content for m in messages])
+        if len(self.seen) > 1:
+            return ChatResponse(Message.assistant("Going on."), END_TURN)
+        if self.fails:
+            raise RuntimeError("the model is down")
+        try:
+            while True:
+                progress.emit("token", "word ")
+                await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            self.stopped = True
+            raise
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_stopped_or_failed_answer_stops_the_work_and_the_chat_goes_on(client, admin_scope, monkeypatch, fails):
+    """The Stop button closes the stream. The model must stop too, and "go on" must still make sense."""
+    model = SlowModel(fails)
+    container = client.app.state.container
+    monkeypatch.setattr(container.models, "get_model", lambda provider_id=None: model)
+    monkeypatch.setattr(container.runtime, "_verify_enabled", lambda: False)
+
+    async def run():
+        events = []
+        stream = (await chat_stream(ChatDTO(message="Plan my week"), SimpleNamespace(app=client.app))).body_iterator
+        async for chunk in stream:
+            if chunk.startswith("data: "):
+                events.append(json.loads(chunk[6:]))
+                if events[-1].get("kind") == "token":
+                    break
+        await stream.aclose()
+        await asyncio.sleep(0.05)
+        return events, await container.runtime.chat("go on", events[0]["conversation_id"])
+
+    with use_scope(admin_scope):
+        events, again = asyncio.run(run())
+    assert events[0]["type"] == "start" and again["answer"] == "Going on."
+    assert events[-1]["type"] == "error" if fails else model.stopped
+    before, note, now = model.seen[1][-3:]
+    assert before == "Plan my week" and "stopped or failed" in note and now == "go on"

@@ -4,6 +4,7 @@ Wires together the middleware stack, automatic route/websocket discovery,
 and the service container lifecycle (startup/shutdown).
 """
 
+import importlib.util
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -66,7 +67,9 @@ def create_app() -> FastAPI:
         cors_allow_credentials=settings.cors_origins != ["*"],
         rate_limit=True,
         rate_limit_rpm=settings.RATE_LIMIT_RPM,
-        compression=True,
+        # Without the brotli package corewishlib sends gzip labelled "br": browsers can't
+        # read that and the whole window stays blank. Plain answers are better.
+        compression=importlib.util.find_spec("brotli") is not None,
         compression_min_size=512,
         # nosniff / frame-deny / no-referrer on every response.
         security_headers=True,

@@ -61,7 +61,7 @@ def build_server(api=None):
         server_url = config.server
         if server_url:
             # SecondMe on this computer isn't open? Start it in the background (doesn't block MCP startup).
-            threading.Thread(target=background.ensure_running, args=(server_url,), daemon=True).start()
+            threading.Thread(target=lambda: background.ensure_running(server_url) and api.follow(), daemon=True).start()
     default_project = _default_project()
     server = MCPServer("SecondMe", instructions=INSTRUCTIONS)
 
@@ -75,6 +75,7 @@ def build_server(api=None):
             except httpx.TransportError:
                 if not (server_url and background.ensure_running(server_url)):
                     raise RuntimeError("SecondMe is not running and could not be started — open the SecondMe app") from None
+                api.follow()
                 return fn(*args, **kwargs)
         except ApiError as exc:
             hint = " (run `secondme-client login`)" if exc.status in (401, 403) else ""

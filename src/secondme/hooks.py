@@ -48,7 +48,8 @@ def main(argv: list[str] | None = None, api=None) -> int:
                 # SecondMe on this computer not open? Start it in the background. Session start waits
                 # for it (the briefing matters); other hooks only kick it off and stay fast.
                 if not background.is_running(config.server):
-                    background.ensure_running(config.server, wait=20 if handler is session_start else 0)
+                    if background.ensure_running(config.server, wait=20 if handler is session_start else 0):
+                        config = ClientConfig.load()  # it may be on another port now
                 api = ApiClient(config, timeout=8)
             output = handler(event, api)
             if output:

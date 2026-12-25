@@ -22,9 +22,14 @@ class FakeModels:
 
     def __init__(self, model):
         self.model = model
+        self.asked = []  # the provider ids
 
     def get_model(self, provider_id=None):
+        self.asked.append(provider_id)
         return self.model
+
+    def provider_config(self, provider_id):
+        return {"id": provider_id} if provider_id == "qwen" else None
 
 
 class FakeRuntime:
@@ -71,7 +76,7 @@ def test_editor_runs_the_tools_and_a_rejected_edit_reaches_the_model():
     result, calls = run_with_editor(assistant, bridge, "say hello instead", answers)
 
     assert [name for name, _ in calls] == ["read_file", "edit_file"]
-    assert calls[1][1] == {"path": "app.py", "old_text": "hi", "new_text": "hello"}
+    assert calls[1][1] == {"path": "app.py", "old_text": "hi", "new_text": "hello", "replace_all": False}
     assert "print('hi')" in model.calls[1][-1].content  # the file content came from the editor
     assert "rejected" in model.calls[2][-1].content  # the model was told the person said no
     assert result["tools_used"] == ["read_file", "edit_file"] and result["conversation_id"]
@@ -521,3 +526,261 @@ def test_web_search_query_is_written_by_the_model_also_for_the_first_message(cli
     assert asyncio.run(runtime._search_query(message, [])) == "python 3.14 new features"
     monkeypatch.setattr(runtime, "_models", Online("NONE"))
     assert asyncio.run(runtime._search_query("thanks!", [])) == ""
+
+
+def test_stopped_or_failed_work_is_remembered(tmp_path):
+    """The files were already changed when the person pressed Stop: the next message must know what was done."""
+    from corewishlib.ai import Message
+    from corewishlib.ai.types import END_TURN, TOOL_USE, ChatResponse, Usage
+
+    from secondme.infrastructure.services.code_chat_store import FileCodeChatStore
+
+    edit = ToolCall(id="1", name="edit_file", arguments={"path": "app.py", "old_text": "hi", "new_text": "hello"})
+    command = ToolCall(id="2", name="run_command", arguments={"command": "pytest"})
+
+    class Model:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, messages, tools=(), system=None):
+            self.calls.append(list(messages))
+            if len(self.calls) <= 2:
+                return ChatResponse(Message.assistant("", tool_calls=[[edit, command][len(self.calls) - 1]]), TOOL_USE, Usage(0, 0))
+            if len(self.calls) == 3:
+                raise RuntimeError("the model is down")
+            return ChatResponse(Message.assistant("app.py says hello; the tests didn't finish."), END_TURN, Usage(0, 0))
+
+    model, bridge = Model(), EditorBridge()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), bridge, chats=FileCodeChatStore(tmp_path))
+
+    async def stopped():
+        def sink(event):
+            if event["kind"] == "editor_tool" and event["tool"] == "edit_file":
+                asyncio.get_running_loop().call_soon(bridge.answer, event["id"], "edited app.py", False)
+            elif event["kind"] == "editor_tool":  # the person presses Stop while the command runs
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        token = progress.set_sink(sink)
+        try:
+            task = asyncio.create_task(assistant.chat("say hello", conversation_id="c1"))
+            await task
+        finally:
+            progress.reset_sink(token)
+
+    with use_scope(OWNER), pytest.raises(asyncio.CancelledError):
+        asyncio.run(stopped())
+    with pytest.raises(RuntimeError):
+        chat(assistant, message="go on", conversation_id="c1")
+    result = chat(assistant, message="what did you do?", conversation_id="c1")
+
+    seen = model.calls[-1]
+    assert [m.content for m in seen if m.role == "user" and not m.tool_call_id] == ["say hello", "go on", "what did you do?"]
+    results = {m.tool_call_id: m for m in seen if m.tool_call_id}
+    assert results["1"].content == "edited app.py" and not results["1"].is_error
+    assert results["2"].is_error and "stopped" in results["2"].content  # every tool call has a result: models insist on it
+    assert "hello" in result["answer"]
+    with use_scope(OWNER):
+        kinds = [item["type"] for item in assistant.open_chat("c1")["items"]]
+    assert kinds == ["user", "diff", "step", "answer", "user", "answer", "user", "answer"]
+
+
+def test_every_message_gets_the_projects_memories():
+    from types import SimpleNamespace as NS
+
+    class Memory:
+        async def project_context(self, project, query):
+            return {"project": project, "related_knowledge": [],
+                    "memories": [NS(project=project, kind="decision", importance=4, content="Indent with tabs")]}
+
+    model = RecordingModel()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), Memory(), FakeActivity(), EditorBridge())
+    first = chat(assistant, message="add a file", project="C:/code/Demo")
+    chat(assistant, message="and another", project="C:/code/Demo", conversation_id=first["conversation_id"])
+    assert all("Project memory: Demo" in call["system"] and "Indent with tabs" in call["system"] for call in model.calls)
+
+
+class ReadingModel:
+    """Reads one file per step, `steps` times, then answers; summarizes when asked."""
+
+    def __init__(self, steps):
+        self.steps, self.calls, self.summaries = steps, [], 0
+
+    async def complete(self, messages, tools=(), system=None):
+        from corewishlib.ai import Message
+        from corewishlib.ai.types import END_TURN, TOOL_USE, ChatResponse, Usage
+
+        if "summarize" in (system or ""):
+            self.summaries += 1
+            return ChatResponse(Message.assistant("SUMMARY: read some files"), END_TURN, Usage(0, 0))
+        self.calls.append(list(messages))
+        if len(self.calls) > self.steps:
+            return ChatResponse(Message.assistant("Done."), END_TURN, Usage(0, 0))
+        call = ToolCall(id=f"r{len(self.calls)}", name="read_file", arguments={"path": f"f{len(self.calls)}.py"})
+        return ChatResponse(Message.assistant("", tool_calls=[call]), TOOL_USE, Usage(0, 0))
+
+
+def test_a_long_task_shortens_old_tool_results_to_fit_the_context():
+    from secondme.application.code.assistant import estimate_tokens
+
+    model, bridge = ReadingModel(steps=12), EditorBridge()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), bridge, compact_at=6000, max_steps=50)
+    content = "first line\n" + "x" * 4000  # about 1000 tokens
+    result, _ = run_with_editor(assistant, bridge, "read everything", {"read_file": (content, False)})
+    assert result["answer"] == "Done." and model.summaries == 0  # no extra model calls needed
+    assert max(estimate_tokens(messages) for messages in model.calls) <= 6000
+    last = [m for m in model.calls[-1] if m.tool_call_id]
+    assert len(last) == 12 and last[-1].content == content  # the newest results are complete
+    assert last[0].content.startswith("first line\n") and "shortened" in last[0].content
+
+
+def test_a_long_task_is_summarized_when_shortening_is_not_enough():
+    model, bridge = ReadingModel(steps=6), EditorBridge()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), bridge, compact_at=5000, max_steps=50)
+    content = "y" * 8000  # about 2000 tokens
+    result, _ = run_with_editor(assistant, bridge, "read everything", {"read_file": (content, False)})
+    assert result["answer"] == "Done." and model.summaries >= 1
+    last = model.calls[-1]
+    assert "SUMMARY: read some files" in last[0].content and "read everything" in last[0].content  # the request is kept
+    assert last[-1].content == content  # what it just read is still there
+    assert last[1].role == "assistant" and last[1].tool_calls  # user, assistant, results: a valid conversation
+
+
+def test_one_step_bigger_than_the_context_limit_is_not_cut():
+    """More parallel reads in one step than are kept complete: the model hasn't seen them yet."""
+    from corewishlib.ai import Message
+    from corewishlib.ai.types import END_TURN, TOOL_USE, ChatResponse, Usage
+
+    seen = []
+
+    class Model:
+        async def complete(self, messages, tools=(), system=None):
+            assert "summarize" not in (system or "")
+            seen.append(list(messages))
+            if len(seen) > 1:
+                return ChatResponse(Message.assistant("Done."), END_TURN, Usage(0, 0))
+            calls = [ToolCall(id=f"r{i}", name="read_file", arguments={"path": f"f{i}.py"}) for i in range(12)]
+            return ChatResponse(Message.assistant("", tool_calls=calls), TOOL_USE, Usage(0, 0))
+
+    bridge = EditorBridge()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(Model()), None, FakeActivity(), bridge, compact_at=1000)
+    run_with_editor(assistant, bridge, "read them", {"read_file": ("z" * 4000, False)})
+    assert [m.content for m in seen[1] if m.tool_call_id] == ["z" * 4000] * 12
+
+
+def test_a_silent_code_chat_keeps_its_connection_open(client, monkeypatch):
+    from corewishlib.ai import Message
+    from corewishlib.ai.types import END_TURN, ChatResponse, Usage
+
+    from secondme.api.routes.code import code_chat
+
+    class Slow:
+        async def complete(self, messages, tools=(), system=None):
+            await asyncio.sleep(0.5)
+            return ChatResponse(Message.assistant("Thought about it."), END_TURN, Usage(0, 0))
+
+    monkeypatch.setattr(code_chat, "KEEP_ALIVE_SECONDS", 0.1)
+    monkeypatch.setattr(client.app.state.container.models, "get_model", lambda provider_id=None: Slow())
+    with client.stream("POST", f"{API}/code/chat", json={"message": "think"}) as response:
+        lines = [line for line in response.iter_lines() if line]
+    assert lines.count(": ping") >= 2
+    assert json.loads(lines[-1][6:])["data"]["answer"] == "Thought about it."
+
+
+def test_the_projects_rules_reach_the_model(client, monkeypatch):
+    model = RecordingModel()
+    monkeypatch.setattr(client.app.state.container.models, "get_model", lambda provider_id=None: model)
+    response = client.post(f"{API}/code/chat", json={"message": "hi", "rules": "## AGENTS.md\nWrite Turkish comments."})
+    assert response.status_code == 200 and "Write Turkish comments." in model.calls[-1]["system"]
+    client.post(f"{API}/code/chat", json={"message": "hi"})
+    assert "rules for assistants" not in model.calls[-1]["system"]
+    assert client.post(f"{API}/code/chat", json={"message": "hi", "rules": "x" * 20001}).status_code == 422
+
+
+def test_a_chat_goes_on_after_an_answer_cut_at_the_token_limit():
+    """The agent doesn't run the tool calls of a cut answer; without a result the model would refuse every next message."""
+    from corewishlib.ai import Message
+    from corewishlib.ai.types import MAX_TOKENS, ChatResponse
+
+    call = ToolCall(id="1", name="write_file", arguments={"path": "big.py"})
+    model = ScriptedChatModel([ChatResponse(Message.assistant("Writing", tool_calls=[call]), MAX_TOKENS), "Continuing."])
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), EditorBridge())
+    first = chat(assistant, message="write a big file")
+    chat(assistant, message="go on", conversation_id=first["conversation_id"])
+    assert [m.role for m in model.calls[1]] == ["user", "assistant", "tool", "assistant", "user"]
+    assert model.calls[1][2].tool_call_id == "1" and model.calls[1][2].is_error
+
+
+def test_todos_questions_and_multi_edit_reach_the_editor_and_the_history(tmp_path):
+    from secondme.infrastructure.services.code_chat_store import FileCodeChatStore
+
+    edits = [{"old_text": "a", "new_text": "b"}, {"old_text": "c", "new_text": "d\ne", "replace_all": True}]
+    model = ScriptedChatModel([
+        ToolCall(id="1", name="update_todos",
+                 arguments={"todos": [{"content": "Ask", "status": "in_progress"}, {"content": "Edit"}]}),
+        ToolCall(id="2", name="ask_user",
+                 arguments={"question": "Which?", "options": ["Fast", {"label": "Safe", "description": "slower"}]}),
+        ToolCall(id="3", name="multi_edit", arguments={"path": "a.py", "edits": json.dumps(edits)}),  # some models send lists as text
+        ToolCall(id="4", name="multi_edit", arguments={"path": "a.py", "edits": [{"old": "x"}]}),
+        "Done.",
+    ])
+    bridge, events = EditorBridge(), []
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), bridge, chats=FileCodeChatStore(tmp_path))
+
+    def sink(event):
+        events.append(event)
+        if event["kind"] == "editor_tool":
+            answer = "The user picked: Safe" if event["tool"] == "ask_user" else "edited a.py"
+            asyncio.get_running_loop().call_soon(bridge.answer, event["id"], answer, False)
+
+    async def go():
+        token = progress.set_sink(sink)
+        try:
+            return await assistant.chat("change it", "c1")
+        finally:
+            progress.reset_sink(token)
+
+    with use_scope(OWNER):
+        asyncio.run(go())
+        items = assistant.open_chat("c1")["items"]
+
+    todos = [{"content": "Ask", "status": "in_progress"}, {"content": "Edit", "status": "pending"}]
+    assert [e["todos"] for e in events if e["kind"] == "todos"] == [todos]
+    calls = [(e["tool"], e["arguments"]) for e in events if e["kind"] == "editor_tool"]
+    assert calls[0] == ("ask_user", {"question": "Which?", "multiple": False, "options": [
+        {"label": "Fast", "description": ""}, {"label": "Safe", "description": "slower"}]})
+    assert calls[1] == ("multi_edit", {"path": "a.py", "edits": [{**edits[0], "replace_all": False}, edits[1]]})
+    assert len(calls) == 2 and "old_text" in model.calls[4][-1].content  # the wrong one never reached the editor
+    assert [i["type"] for i in items] == ["user", "todos", "answered", "diff", "step", "answer"]
+    assert items[1]["todos"] == todos and items[2]["answer"] == "The user picked: Safe"
+    assert items[3]["lines"] == [["-", "a"], ["+", "b"], ["-", "c"], ["+", "d"], ["+", "e"]]
+
+
+def test_plan_mode_can_ask_but_sub_agents_cannot():
+    model = RecordingModel()
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(model), None, FakeActivity(), EditorBridge())
+    chat(assistant, message="plan it", mode="plan")
+    assert "ask_user" in model.calls[0]["tools"] and "multi_edit" not in model.calls[0]["tools"]
+    assert not {"ask_user", "update_todos", "multi_edit"} & {t.name for t in assistant._subagent_tools()}
+
+
+def test_the_picked_model_is_used_and_an_unknown_one_falls_back():
+    for picked, used in (("qwen", "qwen"), ("gone", None), ("", None)):
+        models = FakeModels(ScriptedChatModel(["ok"]))
+        chat(CodeAssistant(FakeRuntime(), models, None, FakeActivity(), EditorBridge()), message="hi", model=picked)
+        assert set(models.asked) == {used}
+
+
+def test_the_chat_lists_the_configured_models(client):
+    response = client.get(f"{API}/code/models")
+    assert response.status_code == 200 and isinstance(response.json()["data"], list)
+
+
+def test_what_it_said_between_the_steps_is_in_the_history():
+    from corewishlib.ai import Message
+
+    from secondme.application.code.assistant import history_items
+
+    read = ToolCall(id="1", name="read_file", arguments={"path": "a"})
+    items = history_items([Message.user("fix it"), Message.assistant("I look first.", [read]), Message.tool("1", "x"),
+                           Message.assistant("Fixed.")])
+    assert [i["type"] for i in items] == ["user", "text", "step", "answer"] and items[1]["text"] == "I look first."

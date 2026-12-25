@@ -52,6 +52,9 @@ delete_file and rename_file.
 - End with a short list of the files you wrote or changed."""
 
 # Tools that start other agents: never given to skills or team members (no recursion).
+UNFINISHED = ("(This answer was stopped or failed before it was finished. Tools it had started may already have done "
+              "their work: check before doing it again.)")
+
 ORCHESTRATION_TOOLS = {"run_skill", "run_team", "run_agent_background", "find_skills", "run_subagents"}
 # What the brain's parallel sub-agents may use: looking things up only.
 SUBAGENT_TOOLS = ["search_knowledge", "read_url", "web_search", "recall", "list_skills", "list_teams"]
@@ -779,6 +782,15 @@ class BrainRuntime:
         scope = current_scope()
         key = f"{scope.workspace_id}:{scope.user_id}:{conversation_id}"  # never share a chat across users
         history = self._conversations.get(key, [])
+        try:
+            return await self._answer(message, conversation_id, key, history, web)
+        except BaseException:  # stopped by the person, or the model failed: "go on" must still make sense
+            if self._conversations.get(key, history) is history:
+                self._conversations[key] = [*history, Message.user(message), Message.assistant(UNFINISHED)]
+            raise
+
+    async def _answer(self, message: str, conversation_id: str, key: str, history: list[Message], web: bool) -> dict:
+        scope = current_scope()
         progress.emit("thinking", "Understanding your request")
         web_block, sources, web_error = await self._web_context(message, history) if web else ("", [], "")
 

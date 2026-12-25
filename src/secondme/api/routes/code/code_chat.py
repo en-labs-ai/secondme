@@ -14,6 +14,10 @@ from secondme.application.common import progress
 
 router = APIRouter(prefix="/code", tags=["code"])
 
+# Nothing to report (a long command, the person reads a diff): say so this often, or the connection is cut.
+# VS Code's fetch gives up after 5 silent minutes, a proxy often after 1.
+KEEP_ALIVE_SECONDS = 15
+
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
@@ -22,7 +26,8 @@ def _sse(event: dict) -> str:
 @router.post("/chat")
 async def code_chat(payload: CodeChatDTO, request: Request):
     """Events: {"type": "progress", "kind": "token" | "editor_tool" | ...}, then {"type": "done", "data"} or "error".
-    For "editor_tool" the extension runs the tool and posts the result to /code/tool-results/{id}."""
+    For "editor_tool" the extension runs the tool and posts the result to /code/tool-results/{id}.
+    Lines that start with ":" are comments that keep the connection open."""
     queue: asyncio.Queue = asyncio.Queue()
 
     def sink(event: dict) -> None:
@@ -36,12 +41,16 @@ async def code_chat(payload: CodeChatDTO, request: Request):
         progress.reset_sink(token)
 
     async def events():
+        getter = asyncio.ensure_future(queue.get())
         try:
             while True:
-                getter = asyncio.ensure_future(queue.get())
-                done, _ = await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({task, getter}, timeout=KEEP_ALIVE_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    yield ": ping\n\n"
+                    continue
                 if getter in done:
                     yield _sse(getter.result())
+                    getter = asyncio.ensure_future(queue.get())
                     continue
                 getter.cancel()
                 while not queue.empty():
@@ -54,6 +63,7 @@ async def code_chat(payload: CodeChatDTO, request: Request):
                     yield _sse({"type": "error", "status": 500, "message": f"{type(exc).__name__}: {str(exc)[:300]}"})
                 return
         finally:
+            getter.cancel()
             if not task.done():  # the editor closed the stream (Stop button): stop working
                 task.cancel()
 
