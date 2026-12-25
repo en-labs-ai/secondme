@@ -100,8 +100,36 @@ function tableHtml(rows) {
 
 // `code` stays as it is; bold and italic only outside of it.
 function inline(text) {
-  return esc(text).split(/(`[^`]+`)/).map((part, i) => (i % 2 ? `<code>${part.slice(1, -1)}</code>` : emphasis(part))).join("");
+  return esc(text).split(/(`[^`]+`)/).map((part, i) => (i % 2 ? code(part.slice(1, -1)) : fileLinks(emphasis(part)))).join("");
 }
+
+// ---- links to the project's files: "src/app.py:12" anywhere, `src/app.py` in code ----
+
+const FILE = String.raw`[\p{L}\p{N}_.@+\-\\/]*[\p{L}\p{N}_+\-]\.[A-Za-z]\w{0,9}`;
+const FILE_IN_TEXT = new RegExp(String.raw`(^|[\s(>])(${FILE}):(\d+)(-\d+)?`, "gu");
+const FILE_IN_CODE = new RegExp(String.raw`^(${FILE})(?::(\d+)(?:-\d+)?)?$`, "u");
+
+function fileLink(path, line, label) { // the arguments are escaped already
+  return `<a class="file" role="link" tabindex="0" data-path="${path}" data-line="${line || ""}">${label}</a>`;
+}
+
+function fileLinks(html) {
+  return html.replace(FILE_IN_TEXT, (all, before, path, line, to = "") => before + fileLink(path, line, `${path}:${line}${to}`));
+}
+
+function code(text) {
+  const [, path, line] = text.match(FILE_IN_CODE) || [];
+  return path && (line || /[\\/]/.test(path)) ? `<code>${fileLink(path, line, text)}</code>` : `<code>${text}</code>`;
+}
+
+function openLink(event) {
+  const link = event.target.closest?.("a.file");
+  if (!link || (event.type === "keydown" && event.key !== "Enter")) return;
+  event.preventDefault(); // in a diff card: open the file, don't fold the card
+  vscode.postMessage({ type: "open", path: link.dataset.path, line: Number(link.dataset.line) || 0 });
+}
+log.addEventListener("click", openLink);
+log.addEventListener("keydown", openLink);
 
 function emphasis(text) {
   return text
@@ -141,7 +169,7 @@ function drawText() {
 
 function welcome() {
   add("notice", "Ask SecondMe to change, explain or test the code in this folder. Pick how much it may do on its own "
-    + "(Shift+Tab), paste screenshots, type /compact when the chat gets long. It uses your SecondMe memory, saved "
+    + "(Shift+Tab), paste screenshots, type @ to name a file and /compact when the chat gets long. It uses your SecondMe memory, saved "
     + "knowledge and the web.");
 }
 
@@ -155,10 +183,12 @@ function approvalCard(message) {
     <pre>${esc(message.detail)}</pre>
     ${message.kind === "edit" ? `<div class="muted">The diff is open in the editor.</div>` : ""}
     <input class="note" placeholder="Optional: tell SecondMe what to do instead">
-    <div class="buttons"><button data-ok="1">${yes}</button><button data-ok="0" class="secondary">${no}</button></div>`;
+    <div class="buttons"><button data-ok="1">${yes}</button>${message.kind === "command"
+    ? `<button data-ok="1" data-always="1" class="secondary" title="In this project, exactly this command. Undo it with “SecondMe: Allowed Commands”.">Always allow</button>` : ""
+}<button data-ok="0" class="secondary">${no}</button></div>`;
   card.querySelectorAll("button").forEach((button) => {
     button.onclick = () => vscode.postMessage({
-      type: "decide", id: message.id, ok: button.dataset.ok === "1", note: card.querySelector(".note").value,
+      type: "decide", id: message.id, ok: button.dataset.ok === "1", always: button.dataset.always === "1", note: card.querySelector(".note").value,
     });
   });
   currentBot().steps.appendChild(card);
@@ -172,9 +202,27 @@ function diffCard(message) {
   const card = document.createElement("details");
   card.className = "card diff";
   card.open = message.lines.length <= 40;
-  card.innerHTML = `<summary><span class="kind">${esc(message.kind || (message.isNew ? "Created" : "Edited"))}</span><span class="path">${esc(message.path)}</span><span class="dim">${esc(message.stat)}</span></summary><div class="code">${lines}</div>`;
+  card.innerHTML = `<summary><span class="kind">${esc(message.kind || (message.isNew ? "Created" : "Edited"))}</span><span class="path">${fileLink(esc(message.path), "", esc(message.path))}</span><span class="dim">${esc(message.stat)}</span></summary><div class="code">${lines}</div>`;
   currentBot().steps.appendChild(card);
   scrollDown();
+}
+
+// Under an answer that changed files: take all of its changes back.
+function changesCard(message) {
+  const count = message.files.length;
+  const box = add("changes", `<span class="dim" title="${esc(message.files.join("\n"))}">${count} file${count === 1 ? "" : "s"} changed</span>
+    <button type="button" class="secondary" title="Puts back every file SecondMe edited, created, deleted or moved for this message. What commands changed stays.">Undo</button>`);
+  box.dataset.id = message.id;
+  box.querySelector("button").onclick = () => vscode.postMessage({ type: "undo", id: message.id });
+}
+
+function changesUndone(message) {
+  const box = log.querySelector(`.changes[data-id="${CSS.escape(message.id)}"]`);
+  if (!box) return;
+  const left = message.skipped.map((s) => `<div class="dim">${esc(s.path)} was left as it is: ${esc(s.reason)}</div>`).join("");
+  box.querySelectorAll(".result").forEach((el) => el.remove());
+  if (message.restored.length) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", `<div class="result">${message.restored.length ? `<div>Undone: ${message.restored.map(esc).join(", ")}</div>` : ""}${left}</div>`);
 }
 
 function imageCard(message) {
@@ -329,6 +377,12 @@ window.addEventListener("message", ({ data: message }) => {
     }
   } else if (message.type === "diff") {
     diffCard(message);
+  } else if (message.type === "changes") {
+    changesCard(message);
+  } else if (message.type === "undone") {
+    changesUndone(message);
+  } else if (message.type === "files") {
+    if (currentMention()?.query === message.query) showPopup(message.files.map((file) => ({ name: file, desc: "", file })));
   } else if (message.type === "command") {
     commandCard(message);
   } else if (message.type === "image") {
@@ -392,7 +446,7 @@ window.addEventListener("message", ({ data: message }) => {
   }
 });
 
-// ---- "/" command popup ----
+// ---- popup above the input: "/" commands and "@" files ----
 // send: sent to extension.js as text. mode: switches the mode here, nothing is sent.
 
 const slash = document.getElementById("slash");
@@ -405,19 +459,41 @@ const COMMANDS = [
   { name: "/accept-edits", desc: "Mode: auto-accept edits", mode: "acceptEdits" },
   { name: "/auto", desc: "Mode: auto (no questions)", mode: "auto" },
 ];
-let matches = [];
+let matches = []; // what the popup offers: commands, or { name, file }
 let active = 0;
 
 function updateSlash() {
   const text = input.value;
-  // only while the whole input is one word that starts with "/"
-  matches = /^\/\S*$/.test(text) ? COMMANDS.filter((c) => c.name.startsWith(text.toLowerCase())) : [];
+  const mention = currentMention();
+  // commands: only while the whole input is one word that starts with "/"
+  if (/^\/\S*$/.test(text)) showPopup(COMMANDS.filter((c) => c.name.startsWith(text.toLowerCase())));
+  else if (mention) vscode.postMessage({ type: "files", query: mention.query }); // the answer opens the popup
+  else hideSlash();
+}
+
+// The "@name" being typed right before the cursor: { start, query }, or null.
+function currentMention() {
+  const before = input.value.slice(0, input.selectionStart);
+  const at = before.match(/(?:^|\s)@([^\s@"]*)$/);
+  return at && { start: before.length - at[1].length - 1, query: at[1] };
+}
+
+function showPopup(items) {
+  matches = items;
   active = Math.min(active, Math.max(matches.length - 1, 0));
   slash.hidden = !matches.length;
   slash.innerHTML = matches.map((c, i) => `<div class="cmd${i === active ? " active" : ""}" data-i="${i}"><span class="name">${esc(c.name)}</span><span class="desc">${esc(c.desc)}</span></div>`).join("");
   slash.querySelectorAll(".cmd").forEach((row) => {
-    row.onmousedown = (event) => { event.preventDefault(); runCommand(matches[Number(row.dataset.i)]); };
+    row.onmousedown = (event) => { event.preventDefault(); pickMatch(matches[Number(row.dataset.i)]); };
   });
+}
+
+function pickMatch(match) {
+  if (!match.file) { runCommand(match); return; }
+  const mention = currentMention();
+  hideSlash();
+  if (mention) input.setRangeText(`@${/\s/.test(match.file) ? `"${match.file}"` : match.file} `, mention.start, input.selectionStart, "end");
+  input.focus();
 }
 
 function hideSlash() {
@@ -463,12 +539,12 @@ input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       active = (active + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
-      updateSlash();
+      showPopup(matches);
       return;
     }
     if ((event.key === "Enter" && !event.shiftKey) || (event.key === "Tab" && !event.shiftKey)) {
       event.preventDefault();
-      runCommand(matches[active]);
+      pickMatch(matches[active]);
       return;
     }
     if (event.key === "Escape") {

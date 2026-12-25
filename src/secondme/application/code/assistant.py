@@ -54,6 +54,7 @@ CODE_PROMPT = """You are SecondMe Code, a coding assistant working inside the us
 
 How to work:
 - Look before you change: list_files, search and read_file. Never guess what a file contains.
+- "@path" in a message names a file of the project: read it first.
 - Change code with edit_file (old_text copied exactly from read_file, unique in the file) or write_file for new files;
   delete_file / rename_file to remove or move files. The user may approve every change and can reject it: then ask
   what they want instead, don't repeat it.
@@ -102,7 +103,7 @@ class CodeAssistant:
         self._inbox: dict[str, list[str]] = {}  # running chats -> messages the user sent meanwhile
 
     async def chat(self, message: str, conversation_id: str | None = None, project: str = "", context: str = "",
-                   mode: str = "ask", effort: str = "", images: list[dict] | None = None) -> dict:
+                   mode: str = "ask", effort: str = "", images: list[dict] | None = None, rules: str = "") -> dict:
         conversation_id = conversation_id or str(uuid4())
         key = _key(conversation_id)
         history = self._history(key, conversation_id)
@@ -115,6 +116,8 @@ class CodeAssistant:
         if project:  # its memories; every time, because the system prompt isn't part of the saved conversation
             briefing = render_context(await self._memory.project_context(project, message), max_chars=3000)
             parts.append(f"What SecondMe knows about this project and the user:\n{briefing}")
+        if rules:
+            parts.append(f"The project's rules for assistants. Follow them, unless the user asks for something else:\n{rules}")
         if context:
             parts.append(f"The editor right now (open file, selection, errors):\n{context}")
         tools = editor_tools(self._bridge) + self._runtime.build_tools(BRAIN_TOOLS, orchestration=False)

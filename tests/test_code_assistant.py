@@ -679,3 +679,13 @@ def test_a_silent_code_chat_keeps_its_connection_open(client, monkeypatch):
         lines = [line for line in response.iter_lines() if line]
     assert lines.count(": ping") >= 2
     assert json.loads(lines[-1][6:])["data"]["answer"] == "Thought about it."
+
+
+def test_the_projects_rules_reach_the_model(client, monkeypatch):
+    model = RecordingModel()
+    monkeypatch.setattr(client.app.state.container.models, "get_model", lambda provider_id=None: model)
+    response = client.post(f"{API}/code/chat", json={"message": "hi", "rules": "## AGENTS.md\nWrite Turkish comments."})
+    assert response.status_code == 200 and "Write Turkish comments." in model.calls[-1]["system"]
+    client.post(f"{API}/code/chat", json={"message": "hi"})
+    assert "rules for assistants" not in model.calls[-1]["system"]
+    assert client.post(f"{API}/code/chat", json={"message": "hi", "rules": "x" * 20001}).status_code == 422

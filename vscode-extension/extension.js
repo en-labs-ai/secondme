@@ -13,10 +13,14 @@ const os = require("os");
 const path = require("path");
 const { inside, isSecret, needsApproval, realRelative } = require("./lib/safety");
 const { shellCommand, systemLine } = require("./lib/shell");
-const { cut, diffLines, diffStat, replaceOnce, tail } = require("./lib/text");
+const { cut, diffLines, diffStat, rankFiles, replaceOnce, tail } = require("./lib/text");
+const { Journal } = require("./lib/undo");
 
 const SKIP = "**/{.git,node_modules,.venv,venv,__pycache__,dist,build,target,out,.idea,.gradle}/**";
 const MAX_RESULT = 30000; // characters of one tool result sent back to the model
+const RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]; // the project's rules for assistants
+const MAX_RULES = 16000; // characters of them sent with a message
+const MAX_UNDO = 20; // messages whose changes can still be undone
 
 function activate(context) {
   const proposals = new Proposals();
@@ -35,6 +39,7 @@ function activate(context) {
     vscode.commands.registerCommand("secondme.closeChatPanel", () => vscode.commands.executeCommand("workbench.action.closePanel")),
     vscode.commands.registerCommand("secondme.setToken", () => setToken(context)),
     vscode.commands.registerCommand("secondme.askAboutSelection", () => chat.askAboutSelection()),
+    vscode.commands.registerCommand("secondme.allowedCommands", () => chat.showAllowedCommands()),
   );
   return context.extensionMode === vscode.ExtensionMode.Test ? { chat } : undefined; // for integration/index.js
 }
@@ -128,6 +133,10 @@ class ChatView {
     this.jobs = new Map(); // background commands: id -> { command, child, output, done, code, waiters }
     this.joining = []; // messages sent while working, on their way into the running task: { seq, id, text, images }
     this.waiting = []; // messages sent while working that the server couldn't take: sent next
+    this.journals = new Map(); // task id -> its file changes, to undo them
+    this.undone = []; // files put back since the last message: the model is told
+    this.rulesShown = null; // the chat that was told which rule files are used
+    this.fileList = null; // the project's files for "@": { time, files }
     // ask: confirm edits + commands · acceptEdits: confirm commands · auto: confirm nothing · plan: look, then propose
     this.mode = context.globalState.get("secondme.mode", "ask");
     this.effort = context.globalState.get("secondme.effort", ""); // "" = the model's default reasoning
@@ -167,13 +176,20 @@ class ChatView {
       const resolve = this.decisions.get(message.id);
       if (resolve) {
         this.decisions.delete(message.id);
-        resolve({ ok: message.ok, note: message.note || "" });
+        resolve({ ok: message.ok, note: message.note || "", always: Boolean(message.always) });
       }
+    } else if (message.type === "undo") {
+      this.undo(message.id);
+    } else if (message.type === "open") {
+      this.openFile(message.path, message.line);
+    } else if (message.type === "files") {
+      this.suggestFiles(message.query);
     }
   }
 
   newChat() {
     this.stop(true);
+    this.undone = [];
     this.conversationId = null;
     this.post({ type: "clear" });
   }
@@ -228,6 +244,7 @@ class ChatView {
     }
     await vscode.commands.executeCommand("secondme.chat.focus");
     this.stop(true);
+    this.undone = [];
     this.post({ type: "clear" });
     for (const item of chat.items) {
       if (item.type === "step") {
@@ -277,14 +294,25 @@ class ChatView {
     this.conversationId = this.conversationId || crypto.randomUUID(); // known before the first answer: new messages can join
     // mode: a one-off mode ("Yes, go ahead" after a plan) or the picked one
     // secrets: secret files the person let it read in this task
-    const run = { controller: new AbortController(), tools: Promise.resolve(), mode: mode || this.mode, secrets: new Set() };
+    const run = {
+      id: `r${++this.seq}`, controller: new AbortController(), tools: Promise.resolve(), mode: mode || this.mode,
+      secrets: new Set(), journal: new Journal(),
+    };
     this.running = {};
     this.run = run;
     this.post(id ? { type: "sent", id } : { type: "user", text, images });
     this.post({ type: "status", running: true });
     const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+    const rules = folder ? await projectRules(folder.uri) : { names: [], text: "" };
+    if (rules.names.length && this.rulesShown !== this.conversationId) {
+      this.rulesShown = this.conversationId;
+      this.post({ type: "notice", text: `Following the project's rules in ${rules.names.join(", ")}.` });
+    }
+    const undone = this.undone.splice(0);
+    const context = [undone.length ? `The user undid your earlier changes to these files, their old content is back: ${undone.join(", ")}` : "",
+      editorContext()].filter(Boolean).join("\n\n");
     const body = {
-      message: text, conversation_id: this.conversationId, project: folder ? folder.uri.fsPath : "", context: editorContext(),
+      message: text, conversation_id: this.conversationId, project: folder ? folder.uri.fsPath : "", context, rules: rules.text,
       mode: run.mode, effort: this.effort, images,
     };
     try {
@@ -299,6 +327,7 @@ class ChatView {
       else if (error.message === "fetch failed") this.post({ type: "error", text: `Can't reach SecondMe at ${conn.server} — is the app running?` });
       else this.post({ type: "error", text: String(error.message || error) });
     } finally {
+      run.tools.then(() => this.offerUndo(run)); // also when it was stopped: the last change may just be finishing
       if (this.run === run) {
         this.run = null;
         this.dropDecisions();
@@ -308,6 +337,83 @@ class ChatView {
         if (next) this.send(next.text, next.images, undefined, next.id);
       }
     }
+  }
+
+  // ---- undo: put back every file one message changed ----
+
+  offerUndo(run) {
+    if (run.quiet || !run.journal.steps.length) return;
+    this.journals.set(run.id, run.journal);
+    if (this.journals.size > MAX_UNDO) this.journals.delete(this.journals.keys().next().value);
+    this.post({ type: "changes", id: run.id, files: names(run.journal.files()) });
+  }
+
+  async undo(id) {
+    const journal = this.journals.get(id);
+    if (!journal) return;
+    if (this.run) {
+      this.post({ type: "notice", text: "SecondMe is still working. Stop it first, then undo." });
+      return;
+    }
+    this.journals.delete(id);
+    const { restored, skipped } = await journal.undo(undoFiles);
+    if (!restored.length) this.journals.set(id, journal); // nothing happened: it can be tried again
+    this.undone.push(...names(restored));
+    this.post({ type: "undone", id, restored: names(restored), skipped: skipped.map((s) => ({ path: names([s.path])[0], reason: s.reason })) });
+  }
+
+  // ---- files: links in the answers, "@" suggestions ----
+
+  async openFile(rel, line) {
+    const root = projectRoot();
+    let uri = null;
+    try {
+      uri = fileUri(root, rel);
+    } catch {
+      // outside the project: not opened
+    }
+    if (uri && !(await exists(uri))) { // the answer may name only the end of the path
+      const hits = /[{}[\]*?]/.test(rel) ? [] : await vscode.workspace.findFiles(new vscode.RelativePattern(root, `**/${rel}`), SKIP, 2);
+      uri = hits.length === 1 ? hits[0] : null;
+    }
+    if (!uri) {
+      vscode.window.showInformationMessage(`SecondMe: ${rel} was not found in this project.`);
+      return;
+    }
+    const at = line > 0 ? { selection: new vscode.Range(line - 1, 0, line - 1, 0) } : {};
+    await vscode.commands.executeCommand("vscode.open", uri, at);
+  }
+
+  async suggestFiles(query) {
+    const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+    if (!folder) return;
+    if (!this.fileList || Date.now() - this.fileList.time > 10000) { // listed once while someone types a name
+      const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder.uri, "**/*"), SKIP, 20000);
+      this.fileList = { time: Date.now(), files: uris.map((uri) => relative(folder.uri, uri)) };
+    }
+    this.post({ type: "files", query, files: rankFiles(this.fileList.files, query) });
+  }
+
+  // ---- commands the person always allows: exactly these texts, in this project, kept outside of it ----
+
+  allowedCommands() {
+    return this.context.workspaceState.get("secondme.allowedCommands", []);
+  }
+
+  showAllowedCommands() {
+    const trash = { iconPath: new vscode.ThemeIcon("trash"), tooltip: "Ask again before running it" };
+    const pick = vscode.window.createQuickPick();
+    const draw = () => {
+      pick.items = this.allowedCommands().map((label) => ({ label, buttons: [trash] }));
+      pick.placeholder = pick.items.length ? "Commands SecondMe runs without asking in this project" : "No commands are always allowed in this project";
+    };
+    draw();
+    pick.onDidTriggerItemButton(async ({ item }) => {
+      await this.context.workspaceState.update("secondme.allowedCommands", this.allowedCommands().filter((c) => c !== item.label));
+      draw();
+    });
+    pick.onDidHide(() => pick.dispose());
+    pick.show();
   }
 
   // Sent while SecondMe works: the running task takes it in at its next step (like typing to Claude Code meanwhile).
@@ -409,9 +515,10 @@ class ChatView {
 
   // Ask the person when the action needs it (lib/safety.js says when); throws when they say no.
   async approve(kind, run, root, uris, title, detail, refusal) {
-    if (!needsApproval(kind, run.mode, ...uris.flatMap((uri) => pathsOf(root, uri)))) return;
+    if (!needsApproval(kind, run.mode, ...uris.flatMap((uri) => pathsOf(root, uri)))) return { ok: true };
     const decision = await this.ask(title, detail, kind);
     if (!decision.ok || this.run !== run) throw new Error(`${refusal}${decision.note ? ` They said: ${decision.note}` : ""}`);
+    return decision;
   }
 
   // Files that may hold passwords or keys are only read with the person's OK, in every mode; once per task.
@@ -464,7 +571,9 @@ class ChatView {
         after = make(before);
       }
     }
+    const old = isNew ? null : await savedBytes(uri);
     await applyText(uri, after, isNew);
+    run.journal.wrote(uri.fsPath, old, await vscode.workspace.fs.readFile(uri));
     this.post({ type: "diff", path: rel, isNew, stat: diffStat(before, after), lines: diffLines(before, after) });
     return `${isNew ? "created" : "edited"} ${rel} (${diffStat(before, after)})`;
   }
@@ -477,8 +586,10 @@ class ChatView {
     this.post({ type: "image", path: rel, media_type: args.media_type, data: args.data });
     await this.approve("image", run, root, [uri], existed ? `Replace ${rel} with this picture?` : `Save this picture as ${rel}?`,
       args.prompt || "", "The user rejected this picture.");
-    await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
-    await vscode.workspace.fs.writeFile(uri, Buffer.from(args.data || "", "base64"));
+    const old = existed ? await savedBytes(uri) : null;
+    const picture = Buffer.from(args.data || "", "base64");
+    await writeBytes(uri, picture);
+    run.journal.wrote(uri.fsPath, old, picture);
     return `${existed ? "replaced" : "saved"} the picture as ${rel}`;
   }
 
@@ -490,7 +601,9 @@ class ChatView {
     const folder = (await vscode.workspace.fs.stat(uri)).type === vscode.FileType.Directory;
     await this.approve("delete", run, root, [uri], `Delete ${folder ? "the folder " : ""}${rel}?`, "It goes to the recycle bin.",
       `The user did not allow deleting ${rel}.`);
+    const old = folder ? null : await savedBytes(uri);
     await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+    run.journal.removed(uri.fsPath, old);
     return `deleted ${rel}`;
   }
 
@@ -500,17 +613,18 @@ class ChatView {
     if (source.fsPath === root.fsPath || !(await exists(source))) throw new Error(`No such file or folder: ${rel}`);
     if (await exists(target)) throw new Error(`${newRel} already exists`);
     await this.approve("rename", run, root, [source, target], `Rename ${rel}?`, `${rel} → ${newRel}`, `The user did not allow renaming ${rel}.`);
-    await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)));
-    const edit = new vscode.WorkspaceEdit(); // through the editor: open tabs follow the file
-    edit.renameFile(source, target, { overwrite: false });
-    if (!(await vscode.workspace.applyEdit(edit))) throw new Error(`VS Code could not rename ${rel}`);
+    await moveFile(source, target);
+    run.journal.moved(source.fsPath, target.fsPath);
     return `moved ${rel} -> ${newRel}`;
   }
 
   async runCommand(root, command, run, background) {
     if (!command.trim()) throw new Error("No command given");
-    await this.approve("command", run, root, [], background ? "Run this command in the background?" : "Run this command?", command,
-      "The user did not allow this command.");
+    if (!this.allowedCommands().includes(command.trim())) {
+      const { always } = await this.approve("command", run, root, [], background ? "Run this command in the background?" : "Run this command?",
+        command, "The user did not allow this command.");
+      if (always) await this.context.workspaceState.update("secondme.allowedCommands", [...this.allowedCommands(), command.trim()]);
+    }
     if (background) return this.startJob(root, command);
     const timeout = (vscode.workspace.getConfiguration("secondme").get("commandTimeoutSeconds") || 180) * 1000;
     this.output.appendLine(`\n> ${command}`);
@@ -628,7 +742,7 @@ class ChatView {
     <div id="menu" hidden></div>
     <div id="composer">
     <div id="thumbs"></div>
-    <textarea id="input" rows="3" placeholder="Ask SecondMe to change, explain or test your code… (type / for commands, paste or drop screenshots)"></textarea>
+    <textarea id="input" rows="3" placeholder="Ask SecondMe to change, explain or test your code… (type / for commands, @ for files, paste or drop screenshots)"></textarea>
     <div class="bar">
       <button type="button" id="attach" class="icon" title="Attach images (or paste / drop them)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
       <button type="button" id="slashButton" class="icon" title="Commands"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M14.5 7.5l-5 9"/></svg></button>
@@ -717,6 +831,54 @@ async function editableText(uri) {
   return text;
 }
 
+// A file's content before SecondMe changes it. Unsaved edits are the person's work, so they are saved first:
+// undo then brings them back too.
+async function savedBytes(uri) {
+  const open = openDocument(uri);
+  if (open && open.isDirty) await open.save();
+  return vscode.workspace.fs.readFile(uri);
+}
+
+async function writeBytes(uri, bytes) {
+  await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
+  await vscode.workspace.fs.writeFile(uri, bytes);
+}
+
+async function moveFile(source, target) {
+  await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)));
+  const edit = new vscode.WorkspaceEdit(); // through the editor: open tabs follow the file
+  edit.renameFile(source, target, { overwrite: false });
+  if (!(await vscode.workspace.applyEdit(edit))) throw new Error(`VS Code could not rename ${path.basename(source.fsPath)}`);
+}
+
+// What Journal.undo (lib/undo.js) needs from the editor.
+const undoFiles = {
+  exists: (file) => exists(vscode.Uri.file(file)),
+  read: async (file) => ((await exists(vscode.Uri.file(file))) ? vscode.workspace.fs.readFile(vscode.Uri.file(file)) : null),
+  write: (file, bytes) => writeBytes(vscode.Uri.file(file), bytes),
+  remove: (file) => vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: true }),
+  move: (from, to) => moveFile(vscode.Uri.file(from), vscode.Uri.file(to)),
+  dirty: (file) => Boolean((openDocument(vscode.Uri.file(file)) || {}).isDirty),
+};
+
+// Full paths as the chat shows them.
+function names(files) {
+  const root = projectRoot();
+  return files.map((file) => relative(root, vscode.Uri.file(file)));
+}
+
+// AGENTS.md and friends in the project's main folder: { names, text }.
+async function projectRules(root) {
+  const found = [];
+  for (const name of RULE_FILES) {
+    const uri = fileUri(root, name);
+    if (!(await exists(uri)) || pathsOf(root, uri).some(isSecret)) continue;
+    const content = (await readText(uri).catch(() => "")).trim();
+    if (content && !found.some((f) => f.content === content)) found.push({ name, content }); // often a copy of the other one
+  }
+  return { names: found.map((f) => f.name), text: cut(found.map((f) => `## ${f.name}\n${f.content}`).join("\n\n"), MAX_RULES) };
+}
+
 async function listFiles(root, pattern) {
   const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, pattern), SKIP, 500);
   const names = uris.map((uri) => relative(root, uri)).sort();
@@ -783,8 +945,7 @@ function diagnostics(root, rel) {
 
 async function applyText(uri, text, isNew) {
   if (isNew) {
-    await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
-    await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
+    await writeBytes(uri, new TextEncoder().encode(text));
     return;
   }
   const doc = await vscode.workspace.openTextDocument(uri);

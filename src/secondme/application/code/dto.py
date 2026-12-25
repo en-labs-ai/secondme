@@ -15,6 +15,7 @@ class CodeChatDTO(BaseModel):
     conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")  # saved under this name
     project: str = Field(default="", max_length=500)  # the editor's folder name: its memories are used
     context: str = Field(default="", max_length=60000)  # open file, selection, errors - sent by the editor
+    rules: str = Field(default="", max_length=20000)  # the project's AGENTS.md / CLAUDE.md, sent by the editor
     mode: Literal["ask", "acceptEdits", "auto", "plan"] = "ask"  # plan: look only, then propose a plan
     effort: Literal["", "off", "low", "medium", "high", "xhigh", "max"] = ""  # how hard the model thinks; "" = its default
     images: list[ImageDTO] = Field(default_factory=list, max_length=5)  # screenshots pasted into the chat

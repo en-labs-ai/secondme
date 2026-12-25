@@ -27,10 +27,12 @@ const timer = setTimeout(() => child.kill(), 120000);
 child.on("exit", (code) => {
   clearTimeout(timer);
   console.log(fs.existsSync(report) ? fs.readFileSync(report, "utf8") : `No report (VS Code ended with ${code})`);
-  try {
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch {
-    console.log(`Could not remove ${home}`);
-  }
-  process.exit(code || 0);
+  setTimeout(() => { // on Windows its files stay locked for a moment
+    try {
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      console.log(`Could not remove ${home}`);
+    }
+    process.exit(code || 0);
+  }, 3000);
 });

@@ -4,6 +4,10 @@ html, body {
   padding: 0;
 }
 
+[hidden] {
+  display: none !important; /* also for buttons that set their own display, like Stop */
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -619,4 +623,29 @@ button:disabled {
   max-height: 360px;
   border-radius: 4px;
   margin-bottom: 4px;
+}
+
+/* ---- links to the project's files, undo under an answer ---- */
+
+a.file {
+  color: var(--vscode-textLink-foreground);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+a.file:hover, a.file:focus {
+  text-decoration: underline;
+}
+
+.changes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 0.92em;
+}
+
+.changes .result {
+  flex-basis: 100%;
 }

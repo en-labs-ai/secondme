@@ -17,6 +17,7 @@ class CodeChatCommand(Command):
     mode: str = "ask"
     effort: str = ""
     images: list[dict] = field(default_factory=list)  # [{"media_type", "data" (base64)}]
+    rules: str = ""
 
 
 class CodeChatCommandValidator(Validator):
@@ -31,4 +32,4 @@ class CodeChatHandler:
 
     async def handle(self, command: CodeChatCommand) -> dict:
         return await self._assistant.chat(command.message, command.conversation_id, command.project, command.context,
-                                          command.mode, command.effort, command.images)
+                                          command.mode, command.effort, command.images, command.rules)

@@ -9,7 +9,17 @@ const vscode = require("vscode");
 
 const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
 const file = (rel) => path.join(root, rel);
-const put = (rel, content) => { fs.mkdirSync(path.dirname(file(rel)), { recursive: true }); fs.writeFileSync(file(rel), content); };
+const put = (rel, content) => {
+  fs.mkdirSync(path.dirname(file(rel)), { recursive: true });
+  for (let left = 20; ; left--) {
+    try {
+      return fs.writeFileSync(file(rel), content);
+    } catch (error) {
+      if (error.code !== "EBUSY" || !left) throw error; // Windows: a virus scanner or VS Code just reads it
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+};
 const text = (rel) => fs.readFileSync(file(rel), "utf8");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -173,6 +183,95 @@ const tests = {
     assert.deepEqual(server.requests.slice(-2).map((r) => r.message), ["one", "two"]);
     assert.equal(posts.filter((m) => m.type === "user" && m.text === "two").length, 1); // shown once
     assert.ok(posts.some((m) => m.type === "sent"));
+  },
+
+  async "undo puts back everything a message changed, and the model is told"({ chat, posts, server, run }) {
+    put("u/edit.txt", "old\n");
+    put("u/gone.txt", "keep me\n");
+    put("u/move.txt", "moving\n");
+    put("u/touched.txt", "1\n");
+    const doc = await vscode.workspace.openTextDocument(file("u/edit.txt"));
+    const typed = new vscode.WorkspaceEdit();
+    typed.insert(doc.uri, new vscode.Position(0, 0), "typed by the person\n"); // unsaved work is part of the old content
+    await vscode.workspace.applyEdit(typed);
+    const { results } = await run("auto", async ({ tool }) => [
+      await tool("edit_file", { path: "u/edit.txt", old_text: "old", new_text: "new" }),
+      await tool("write_file", { path: "u/created.txt", content: "x" }),
+      await tool("delete_file", { path: "u/gone.txt" }),
+      await tool("rename_file", { path: "u/move.txt", new_path: "u/sub/moved.txt" }),
+      await tool("edit_file", { path: "u/touched.txt", old_text: "1", new_text: "2" }),
+    ]);
+    assert.ok(results.every((r) => !r.is_error), JSON.stringify(results));
+    assert.equal(text("u/edit.txt"), "typed by the person\nnew\n");
+    const card = await until(() => posts.find((m) => m.type === "changes"), "the undo offer");
+    assert.equal(card.files.length, 5);
+    put("u/touched.txt", "changed by the person\n");
+    await wait(300);
+    await chat.onMessage({ type: "undo", id: card.id });
+    const undone = await until(() => posts.find((m) => m.type === "undone"), "the undo");
+    assert.equal(text("u/edit.txt"), "typed by the person\nold\n");
+    assert.ok(!fs.existsSync(file("u/created.txt")));
+    assert.equal(text("u/gone.txt"), "keep me\n");
+    assert.equal(text("u/move.txt"), "moving\n");
+    assert.equal(text("u/touched.txt"), "changed by the person\n");
+    assert.deepEqual(undone.skipped, [{ path: "u/touched.txt", reason: "it changed since" }]);
+    await run("auto", () => "ok");
+    assert.match(server.requests.at(-1).context, /undid your earlier changes[^\n]*u\/edit\.txt/);
+    await run("auto", () => "ok");
+    assert.ok(!server.requests.at(-1).context.includes("undid")); // said once
+  },
+
+  async "a stopped message can be undone too"({ chat, posts, server }) {
+    put("s.txt", "old\n");
+    posts.length = 0;
+    server.agent = async ({ tool }) => { await tool("edit_file", { path: "s.txt", old_text: "old", new_text: "new" }); return new Promise(() => {}); };
+    chat.send("go", [], "auto");
+    await until(() => posts.some((m) => m.type === "diff"), "the change");
+    chat.stop();
+    const card = await until(() => posts.find((m) => m.type === "changes"), "the undo offer");
+    await chat.onMessage({ type: "undo", id: card.id });
+    await until(() => text("s.txt") === "old\n", "the old content");
+  },
+
+  async "project rules are sent, copies only once"({ chat, posts, server, run }) {
+    chat.newChat();
+    put("AGENTS.md", "Write Turkish comments.\n");
+    put("CLAUDE.md", "Write Turkish comments.\n");
+    await run("auto", () => "ok");
+    assert.equal(server.requests.at(-1).rules, "## AGENTS.md\nWrite Turkish comments.");
+    assert.ok(posts.some((m) => m.type === "notice" && m.text.includes("AGENTS.md")));
+    put("AGENTS.md", "x".repeat(50000));
+    await run("auto", () => "ok");
+    assert.ok(server.requests.at(-1).rules.length < 20000); // the server refuses more
+    assert.ok(!posts.some((m) => m.type === "notice")); // said once per chat
+    fs.rmSync(file("AGENTS.md"));
+    fs.rmSync(file("CLAUDE.md"));
+  },
+
+  async "an always allowed command asks once, others still ask"({ chat, posts, run, approve }) {
+    const twice = ({ tool }) => tool("run_command", { command: "echo one" });
+    await run("ask", twice, () => approve("command", { ok: true, always: true }));
+    assert.match((await run("ask", twice)).results[0].result, /^exit 0/); // no question: would hang here
+    const other = await run("ask", ({ tool }) => tool("run_command", { command: "echo one & echo two" }), () => approve("command", false));
+    assert.ok(other.results[0].is_error);
+    assert.deepEqual(chat.allowedCommands(), ["echo one"]);
+    assert.ok(!fs.existsSync(file(".vscode/settings.json")) || !text(".vscode/settings.json").includes("echo one")); // kept outside the project
+  },
+
+  async "file links open the line, @ suggests files"({ chat, posts }) {
+    put("deep/er/page.js", "1\n2\n3\n4\n");
+    put("node_modules/x/page.js", "no\n");
+    chat.fileList = null;
+    await chat.onMessage({ type: "open", path: "deep/er/page.js", line: 3 });
+    const editor = await until(() => vscode.window.activeTextEditor?.document.fileName === file("deep/er/page.js") && vscode.window.activeTextEditor, "the file");
+    assert.equal(editor.selection.active.line, 2);
+    await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    await chat.openFile("page.js", 1); // only the end of the path
+    await until(() => vscode.window.activeTextEditor?.document.fileName === file("deep/er/page.js"), "the file by its name");
+    posts.length = 0;
+    await chat.onMessage({ type: "files", query: "page" });
+    const answer = await until(() => posts.find((m) => m.type === "files"), "suggestions");
+    assert.deepEqual(answer.files, ["deep/er/page.js"]);
   },
 
   async "a project can't redirect the server or the token"() {
