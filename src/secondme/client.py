@@ -180,13 +180,20 @@ def _workspace(args) -> int:
 
 def _import_claude(_args) -> int:
     """Upload this computer's Claude Code skills and memories to the server."""
-    from secondme.application.memory.service import PERSONAL_KINDS, decode_claude_project, parse_frontmatter
     from secondme.infrastructure.services.integrations import IntegrationService
 
-    api = ApiClient()
+    api, service = ApiClient(), IntegrationService(CONFIG_DIR)
+    skills = import_claude_skills(api, service)
+    print(f"Skills: {skills['imported']} added, {skills['updated']} updated")
+    memories = import_claude_memories(api, service.claude_home)
+    print(f"Memories: {memories['imported']} added, {memories['updated']} updated")
+    return 0
+
+
+def import_claude_skills(api: ApiClient, service) -> dict:
     skills = {s["name"].lower(): s for s in api.get("/skills")["items"]}
-    added = updated = 0
-    for spec in IntegrationService(CONFIG_DIR).read_claude_skills():
+    added = updated = skipped = 0
+    for spec in service.read_claude_skills():
         existing = skills.get(spec["name"].lower())
         if existing and existing.get("source") == "claude-code":
             api.patch(f"/skills/{existing['id']}", {"description": spec["description"], "instructions": spec["instructions"]})
@@ -195,10 +202,17 @@ def _import_claude(_args) -> int:
             api.post("/skills", {"name": spec["name"], "description": spec["description"],
                                  "instructions": spec["instructions"] or spec["description"], "source": "claude-code"})
             added += 1
-    print(f"Skills: {added} added, {updated} updated")
+        else:
+            skipped += 1  # a SecondMe skill with the same name: leave it alone
+    return {"imported": added, "updated": updated, "skipped": skipped}
 
-    count = 0
-    projects_dir = Path.home() / ".claude" / "projects"
+
+def import_claude_memories(api: ApiClient, claude_home: Path) -> dict:
+    from secondme.application.memory.service import PERSONAL_KINDS, decode_claude_project, parse_frontmatter
+
+    added = updated = 0
+    projects = set()
+    projects_dir = claude_home / "projects"
     for memory_dir in projects_dir.glob("*/memory") if projects_dir.exists() else []:
         project = decode_claude_project(memory_dir.parent.name)
         for file in memory_dir.glob("*.md"):
@@ -209,7 +223,7 @@ def _import_claude(_args) -> int:
                 continue
             kind = (meta.get("type") or "fact").lower()
             personal = kind in PERSONAL_KINDS
-            api.post("/memories", {
+            saved = api.post("/memories", {
                 "content": body[:20000], "project": "" if personal else project,
                 "kind": kind if kind in ("fact", "decision", "preference", "feedback", "todo", "reference", "user",
                                          "project", "session") else "fact",
@@ -217,9 +231,12 @@ def _import_claude(_args) -> int:
                 "importance": 4 if personal else 3, "source": "claude-code-import",
                 "external_id": f"{platform.node()}:{file.resolve().as_posix()}",
             })
-            count += 1
-    print(f"Memories: {count} sent (re-imports update instead of duplicating)")
-    return 0
+            projects.add(project)
+            if saved["created"]:
+                added += 1
+            else:
+                updated += 1
+    return {"imported": added, "updated": updated, "projects": sorted(projects)}
 
 
 def _runner(args) -> int:

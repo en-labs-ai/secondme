@@ -73,3 +73,35 @@ def test_skills_import_and_export(client, integrations):
     assert data(client.post(f"{API}/integrations/claude-code/skills/import"))["imported"] == 0
     # a Claude Code skill is never overwritten by an export
     assert client.post(f"{API}/integrations/claude-code/skills/{skills['graphify']['id']}/export").status_code == 400
+
+
+def test_a_shared_servers_page_works_on_this_computer(client, integrations):
+    """The desktop app's window: settings change here, skills and memories go to the server."""
+    from secondme import this_computer
+    from secondme.client import ApiClient, ClientConfig
+
+    api = ApiClient(ClientConfig(token=client.headers["Authorization"][7:]), http=client)
+
+    def run(action, value=None):
+        return this_computer.run(integrations._data_home, action, value, api=api, service=integrations)
+
+    integrations.vscode_mcp_path.parent.mkdir(parents=True)
+    integrations.vscode_mcp_path.write_text("")  # VS Code leaves an empty file sometimes
+    assert run("status")["vscode"]["mcp_registered"] is False
+    assert run("vscode", True)["vscode"]["mcp_registered"] is True
+    assert run("hooks", True)["claude_code"]["hooks_installed"] is True
+    assert run("hooks", False)["claude_code"]["hooks_installed"] is False
+
+    skill = integrations.skills_dir / "from-this-pc"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text('---\nname: from-this-pc\ndescription: "x"\n---\nDo it.')
+    assert run("import-skills") == {"imported": 1, "updated": 0, "skipped": 0}
+    memory = integrations.claude_home / "projects" / "C--code-shop" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "a.md").write_text("---\nname: a\ntype: project\n---\nThe shop uses blue-green deployments on Fridays.")
+    assert run("import-memories")["imported"] == 1 and run("import-memories")["updated"] == 1
+
+    own = next(s for s in data(client.get(f"{API}/skills"))["items"] if s["name"] == "Find the right tool")
+    assert EXPORT_MARKER in open(run("export-skill", own["id"])["path"], encoding="utf-8").read()
+    with pytest.raises(ValueError):
+        run("format-disk")
