@@ -104,7 +104,7 @@ def computer(client, admin_scope, tmp_path, monkeypatch):
     stop.set()
     site.should_exit = site.force_exit = True
     client.portal.call(lambda: _wake(relay, admin_scope.user_id))  # ends the long poll that is still waiting
-    service.close()
+    client.portal.call(service.close)  # in the server's own thread: asyncio isn't thread-safe
 
 
 async def _wake(relay, user_id):
