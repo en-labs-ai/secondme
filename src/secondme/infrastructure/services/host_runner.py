@@ -1,8 +1,9 @@
 """HostRunner - the desktop app runs worker agents for a shared SecondMe server on this computer, by itself.
 
-Sign in once (Settings > Shared server). From then on the runner starts with SecondMe, also at login when
-"Start at login" is on, so `secondme-client runner` is never needed. The connection is kept in
-<home>/runner.json. Someone who already ran `secondme-client login` to a shared server is served too.
+Sign in once: in the window when the app was built for a server (SHARED_SERVER), else in Settings > Shared server.
+From then on the runner starts with SecondMe, also at login when "Start at login" is on, so `secondme-client runner` is
+never needed. The connection is kept in <home>/runner.json. Someone who already ran `secondme-client login` to a shared
+server is served too.
 
 "use_data" in runner.json: this computer works with the shared server's data instead of its own. The window
 opens the server, and client.json points Claude Code, the hooks and VS Code to it.
@@ -21,6 +22,8 @@ import httpx
 from loguru import logger
 
 from secondme.application.common.interfaces import IHostRunner
+from secondme.infrastructure.config.settings import settings
+from secondme.infrastructure.services.background import is_local
 from secondme.infrastructure.services.tls import system_context
 
 
@@ -85,9 +88,7 @@ class HostRunner(IHostRunner):
                 raise ValueError(f"Can't reach {server}: {exc}") from exc
         if me.status_code != 200:
             raise ValueError(f"The server refused the token: {_message(me)}")
-        use_shared_data(self._home, False)  # another server before this one: its sign-in goes first
-        _write(self._file, {"server": server, "token": token, "name": platform.node()})
-        use_shared_data(self._home, use_data)
+        save_connection(self._home, server, token, use_data)
         self.stop()
         self.start()
         return self.status()
@@ -96,18 +97,17 @@ class HostRunner(IHostRunner):
         self.stop()
         use_shared_data(self._home, False)
         _write(self._file, {"disabled": True})  # also keeps a `secondme-client login` from starting it again
+        self.start()  # notices when this computer is connected again
         return self.status()
 
     # ---- the background thread ---------------------------------------------------------------
 
     def start(self) -> None:
-        """Serve the configured shared server in a background thread (no-op without one)."""
-        config = self.config() if self._available else None
-        if config is None or (self._thread is not None and self._thread.is_alive()):
+        """Serve the connected shared server in a background thread, also one that is connected later."""
+        if not self._available or (self._thread is not None and self._thread.is_alive()):
             return
         self._stop = threading.Event()
-        self._state, self._error = "connecting", ""
-        self._thread = threading.Thread(target=self._loop, args=(config, self._stop), name="secondme-runner", daemon=True)
+        self._thread = threading.Thread(target=self._watch, args=(self._stop,), name="secondme-runner", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -116,14 +116,32 @@ class HostRunner(IHostRunner):
         self._thread, self._stop = None, None
         self._state, self._error = "off", ""
 
+    def _watch(self, stop: threading.Event) -> None:
+        """The window (another process) saves the connection too, so look at it now and then."""
+        current, serving = None, threading.Event()
+        while not stop.is_set():
+            config = self.config()
+            wanted = (config["server"], config["token"]) if config else None
+            if wanted != current:
+                serving.set()  # ends the previous connection
+                current, serving = wanted, threading.Event()
+                if config:
+                    self._state, self._error = "connecting", ""
+                    threading.Thread(target=self._loop, args=(config, serving), name="secondme-runner-serve", daemon=True).start()
+            stop.wait(3)
+        serving.set()
+
     def _loop(self, config: dict, stop: threading.Event) -> None:
         def online(_runner: dict) -> None:
-            self._state, self._error = "online", ""
+            if not stop.is_set():
+                self._state, self._error = "online", ""
 
         while not stop.is_set():
             try:
                 self._serve(config, stop, online)
             except Exception as exc:  # unreachable server, revoked token...: show it, try again
+                if stop.is_set():
+                    return
                 logger.warning(f"Runner for {config['server']} stopped: {exc}")
                 self._state, self._error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 stop.wait(30)
@@ -136,17 +154,52 @@ class HostRunner(IHostRunner):
 def shared_server(home: Path) -> str:
     """The shared server whose data this computer uses; "" = its own data."""
     saved = _read(home / "runner.json")
+    if not saved:  # nothing chosen yet: the server this app was built for
+        return settings.SHARED_SERVER.rstrip("/")
     return saved.get("server", "") if saved.get("use_data") else ""
 
 
 def has_shared_server(home: Path) -> bool:
-    return bool(_read(home / "runner.json").get("server"))
+    return bool(_read(home / "runner.json").get("server") or settings.SHARED_SERVER)
+
+
+def save_connection(home: Path, server: str, token: str, use_data: bool) -> None:
+    use_shared_data(home, False)  # another server before this one: its sign-in goes first
+    _write(home / "runner.json", {"server": server, "token": token, "name": platform.node()})
+    use_shared_data(home, use_data)
+
+
+def saved_token(home: Path, server: str) -> str:
+    """This computer's access token for *server*, if the server accepts it; "" = the person has to sign in."""
+    saved, client = _read(home / "runner.json"), _read(home / "client.json")
+    connected = saved.get("server") == server and bool(saved.get("token"))
+    if connected:
+        token = saved["token"]
+    elif client.get("server") == server or is_local(client.get("server", "")):
+        token = client.get("token", "")  # this computer's own token works there too once its data was moved to the server
+    else:
+        token = ""  # another server's token: not for this one
+    if not token:
+        return ""
+    try:
+        me = httpx.get(f"{server}/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}, timeout=15, verify=system_context())
+    except httpx.HTTPError:
+        return ""
+    if me.status_code != 200:
+        return ""
+    if not connected:
+        save_connection(home, server, token, use_data=True)
+    return token
 
 
 def use_shared_data(home: Path, on: bool) -> None:
     """Switch between the connected shared server's data and this computer's own. Nothing is copied or deleted."""
     saved = _read(home / "runner.json")
-    if bool(saved.get("use_data")) == on or not saved.get("server"):
+    server = saved.get("server") or settings.SHARED_SERVER.rstrip("/")
+    if not server or bool(shared_server(home)) == on:
+        return
+    if not saved.get("token"):  # not signed in there yet: only remember the choice
+        _write(home / "runner.json", {"server": server, "use_data": on})
         return
     _write(home / "runner.json", {**saved, "use_data": on})
     client, own = home / "client.json", home / "client.own.json"  # own: the sign-in to this computer's SecondMe

@@ -97,8 +97,13 @@ def where_now(server_url: str) -> str:
 
 
 def is_running(server_url: str, timeout: float = 1.0) -> bool:
+    context = None
+    if server_url.startswith("https://"):  # a company server often has a certificate from the company's own CA
+        from secondme.infrastructure.services.tls import system_context
+
+        context = system_context()
     try:
-        with urllib.request.urlopen(f"{server_url.rstrip('/')}/health", timeout=timeout) as response:
+        with urllib.request.urlopen(f"{server_url.rstrip('/')}/health", timeout=timeout, context=context) as response:
             return response.status == 200 and json.loads(response.read() or b"{}").get("service") == APP_ID
     except Exception:
         return False

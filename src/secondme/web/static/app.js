@@ -2638,6 +2638,7 @@ async function boot() {
     return showAuth();  // not signed in (or session expired)
   }
   $("#auth")?.remove();
+  localStorage.removeItem("secondme.signed_out");
   session.status = await fetch(API + "/auth/status").then((r) => r.json()).then((j) => j.data).catch(() => ({}));
   const sel = $("#ws-switch");
   sel.innerHTML = session.workspaces.map((w) => `<option value="${w.id}" ${w.id === session.workspace.id ? "selected" : ""}>${
@@ -2806,7 +2807,9 @@ pages.account = async () => {
       </div>
     </div></div>`;
   const reload = () => pages.account();
-  $("#logout").onclick = async () => { await fetch(API + "/auth/logout", { method: "POST" }); saveWorkspace(""); location.reload(); };
+  $("#logout").onclick = async () => { await fetch(API + "/auth/logout", { method: "POST" }); saveWorkspace("");
+    localStorage.setItem("secondme.signed_out", "1");  // the desktop app then doesn't sign in by itself (desktop.py)
+    location.reload(); };
   $("#new-token").onsubmit = (e) => { e.preventDefault(); busy(e.submitter, async () => {
     const t = await api("/auth/tokens", { method: "POST", body: { name: e.target.name.value } });
     await reload();

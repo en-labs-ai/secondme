@@ -7,7 +7,9 @@ import threading
 import httpx
 
 from conftest import API, data
-from secondme.infrastructure.services.host_runner import HostRunner, shared_server, use_shared_data
+from secondme.infrastructure.config.settings import settings
+from secondme.infrastructure.services import host_runner
+from secondme.infrastructure.services.host_runner import HostRunner, save_connection, saved_token, shared_server, use_shared_data
 
 
 def fake_server(request: httpx.Request) -> httpx.Response:
@@ -89,3 +91,67 @@ def test_host_runner_endpoints(client):
     assert status["available"] is True and status["connected"] is False
     response = client.post(f"{API}/host-runner", json={"server": "https://sm.company.com"})
     assert response.status_code == 400  # neither a password nor a token
+
+
+SERVER = "https://sm.company.com"
+
+
+def test_an_app_built_for_a_server_opens_it_until_the_person_chooses_otherwise(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SHARED_SERVER", SERVER + "/")
+    own = {"server": "http://127.0.0.1:8765", "token": "smt_own", "workspace": ""}
+    client = tmp_path / "client.json"
+    client.write_text(json.dumps(own))
+    assert shared_server(tmp_path) == SERVER
+    use_shared_data(tmp_path, False)  # the tray, before signing in: the own sign-in stays as it is
+    assert shared_server(tmp_path) == "" and json.loads(client.read_text()) == own
+    use_shared_data(tmp_path, True)
+    assert shared_server(tmp_path) == SERVER and json.loads(client.read_text()) == own
+
+    save_connection(tmp_path, SERVER, "smt_runner", use_data=True)
+    assert json.loads(client.read_text())["server"] == SERVER
+    HostRunner(tmp_path, 8765, serve=lambda *a: a[1].wait(5)).disconnect()
+    assert shared_server(tmp_path) == "" and json.loads(client.read_text()) == own
+
+
+def test_this_computers_token_is_used_when_the_server_knows_it(tmp_path, monkeypatch):
+    sent = []
+
+    def get(url, headers, **_):
+        sent.append(headers["Authorization"])
+        return httpx.Response(200 if headers["Authorization"] == "Bearer smt_moved" else 401)
+
+    monkeypatch.setattr(host_runner.httpx, "get", get)
+    client = tmp_path / "client.json"
+    client.write_text(json.dumps({"server": "https://other.com", "token": "smt_moved"}))
+    assert saved_token(tmp_path, SERVER) == "" and not sent  # another server's token stays here
+    client.write_text(json.dumps({"server": "http://127.0.0.1:8765", "token": "smt_unknown"}))
+    assert saved_token(tmp_path, SERVER) == "" and not (tmp_path / "runner.json").exists()
+    client.write_text(json.dumps({"server": "http://127.0.0.1:8765", "token": "smt_moved"}))
+    assert saved_token(tmp_path, SERVER) == "smt_moved"
+    assert shared_server(tmp_path) == SERVER and json.loads(client.read_text())["server"] == SERVER
+
+
+def test_workers_start_when_the_window_connects(tmp_path):
+    served, running = [], threading.Event()
+
+    def serve(config, stop, on_online):
+        served.append(config["token"])
+        running.set()
+        stop.wait(10)
+
+    runner = HostRunner(tmp_path, 8765, serve=serve)
+    runner.start()
+    assert runner.status()["state"] == "off"
+    for token in ("smt_first", "smt_second"):  # signed in, then someone else signed in
+        save_connection(tmp_path, SERVER, token, use_data=True)
+        assert running.wait(8) and served[-1] == token
+        running.clear()
+    runner.stop()
+
+
+def test_a_token_opens_a_browser_session(client):
+    token = data(client.post(f"{API}/auth/tokens", json={"name": "window"}))["token"]
+    assert client.post(f"{API}/auth/session", headers={"Authorization": "Bearer smt_wrong"}).status_code == 401
+    opened = client.post(f"{API}/auth/session", headers={"Authorization": f"Bearer {token}"})
+    assert opened.status_code == 200 and opened.cookies["secondme_session"]
+    client.cookies.clear()

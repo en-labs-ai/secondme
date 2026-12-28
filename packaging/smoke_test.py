@@ -43,7 +43,8 @@ def get(path: str, token: str = "", body: dict | None = None):
 def main() -> int:
     program = str(Path(sys.argv[1]).resolve())
     home = Path(tempfile.mkdtemp(prefix="secondme-smoke-"))
-    env = {**os.environ, "SECONDME_HOME": str(home), "LOCATION_REFRESH_MINUTES": "0", "SECONDME_NO_TRAY": "1"}
+    env = {**os.environ, "SECONDME_HOME": str(home), "LOCATION_REFRESH_MINUTES": "0", "SECONDME_NO_TRAY": "1",
+           "SHARED_SERVER": ""}  # its own data, not the company server it was built for
 
     def run(*args: str, stdin: str = "", **more):
         return subprocess.run([program, *args], input=stdin.encode(), capture_output=True, timeout=180, cwd=home,

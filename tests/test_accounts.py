@@ -45,16 +45,16 @@ def test_register_through_a_mailed_link(client, inbox):
     assert data(client.get(f"{API}/auth/status"))["email"] == {"register": True, "reset": True, "domains": ["example.com"]}
     assert _post(client, "request-signup", email="x@other.com").status_code == 403
     assert _post(client, "request-signup", email="x@other.com,y@example.com").status_code == 400
-    data(_post(client, "request-signup", email="Carol@example.com", name="Carol"))
-    data(_post(client, "request-signup", email="carol@example.com", name="Carol"))  # again at once: no second mail
-    assert [m[0] for m in inbox] == ["carol@example.com"]
+    data(_post(client, "request-signup", email="Cora@example.com", name="Cora"))
+    data(_post(client, "request-signup", email="cora@example.com", name="Cora"))  # again at once: no second mail
+    assert [m[0] for m in inbox] == ["cora@example.com"]
     token = _token(inbox)
     assert client.get(f"{API}/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401  # not a session
     assert _post(client, "set-password", token=token, password="short").status_code == 422
-    user = data(_post(client, "set-password", token=token, password="carol-pass-1"))["user"]
-    assert user["email"] == "carol@example.com" and user["is_admin"] is False
-    login_headers(client, "carol@example.com", "carol-pass-1")
-    assert _post(client, "set-password", token=token, password="carol-pass-2").status_code == 409
+    user = data(_post(client, "set-password", token=token, password="cora-pass-1"))["user"]
+    assert user["email"] == "cora@example.com" and user["is_admin"] is False
+    login_headers(client, "cora@example.com", "cora-pass-1")
+    assert _post(client, "set-password", token=token, password="cora-pass-2").status_code == 409
 
 
 def test_forgotten_password(client, inbox):

@@ -10,7 +10,14 @@ default `~/.secondme`.
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _built_in_server() -> str:
+    """The company server an installer was built for (packaging/secondme.spec writes this file), or ""."""
+    file = Path(__file__).parents[2] / "shared_server.txt"
+    return file.read_text(encoding="utf-8").strip().rstrip("/") if file.exists() else ""
 
 
 class Settings(BaseSettings):
@@ -18,7 +25,7 @@ class Settings(BaseSettings):
 
     # --- Application ---
     APP_NAME: str = "SecondMe"
-    APP_VERSION: str = "1.3.0"
+    APP_VERSION: str = "1.4.0"
     DEBUG: bool = False
     # Local app: listen on loopback only (it stores your API keys and can fetch URLs).
     HOST: str = "127.0.0.1"
@@ -49,6 +56,9 @@ class Settings(BaseSettings):
     FETCH_TIMEOUT_SECONDS: float = 12.0
     # Allow fetching private/loopback addresses (SSRF). Default: allowed locally, blocked on a server.
     ALLOW_PRIVATE_FETCH: bool | None = None
+
+    # Desktop app: the central server it opens and connects to by itself. "" = this computer's own data.
+    SHARED_SERVER: str = Field(default_factory=_built_in_server)
 
     # --- Multi-user server ---
     # local  = desktop app on your PC (workers may write to folders on this machine)
