@@ -14,6 +14,9 @@ router = APIRouter(prefix="/admin", tags=["workspaces"])
 async def create_user(payload: NewUserDTO, request: Request):
     require_admin()
     identity = identity_service(request)
+    if not payload.password:
+        await identity.invite(payload.email, payload.name, payload.is_admin)
+        return success_response(message="Invitation sent", data={"invited": payload.email})
     user = await identity.register(payload.email, payload.password, payload.name, by_admin=True)
     if payload.is_admin:
         await identity.set_user_flags(user.id, None, True)

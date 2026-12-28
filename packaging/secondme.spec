@@ -6,6 +6,7 @@ Result: dist/SecondMe with
 """
 
 import importlib.util
+import os
 import pkgutil
 import sys
 from pathlib import Path
@@ -36,6 +37,11 @@ data = [
     # Alembic loads migrations from files, so they ship as data (not as compiled modules).
     (str(PACKAGE / "infrastructure" / "database" / "migrations"), "secondme/infrastructure/database/migrations"),
 ]
+if os.environ.get("SHARED_SERVER"):  # the company server this app opens and connects to by itself
+    server_file = Path(workpath) / "shared_server.txt"
+    server_file.parent.mkdir(parents=True, exist_ok=True)
+    server_file.write_text(os.environ["SHARED_SERVER"], encoding="utf-8")
+    data.append((str(server_file), "secondme"))
 excluded = ["pytest", "tkinter"]
 if sys.platform == "linux":
     # The window uses the system's GTK and WebKit: bundled copies break on other versions of Ubuntu.

@@ -4,6 +4,9 @@
 #
 # Push a tag (git tag v1.0.0 && git push origin v1.0.0): both files appear on the Releases page.
 # Actions > desktop-build > Run workflow: only builds them; download them at the bottom of the run's page.
+#
+# Settings > Secrets and variables > Actions > Variables > SHARED_SERVER = https://secondme.your-company.com
+# makes an app that opens that server and connects to it by itself. Without it: an app with its own data.
 name: desktop-build
 
 on:
@@ -32,6 +35,8 @@ jobs:
         run: pytest -q
       - name: Build the app
         run: pyinstaller packaging/secondme.spec
+        env:
+          SHARED_SERVER: ${{ vars.SHARED_SERVER }}
       - name: Build the installer
         run: iscc "/DVersion=$($env:VERSION.TrimStart('v'))" packaging\windows-installer.iss
       - name: Install it and check the installed app
@@ -61,6 +66,8 @@ jobs:
         run: .venv/bin/pytest -q
       - name: Build the app
         run: .venv/bin/pyinstaller packaging/secondme.spec
+        env:
+          SHARED_SERVER: ${{ vars.SHARED_SERVER }}
       - name: Build the package
         run: bash packaging/build_deb.sh "${VERSION#v}"
       - name: Install it and check the installed app

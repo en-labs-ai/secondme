@@ -5,13 +5,17 @@ Rules:
     pre-multi-user install). Later sign-ups need ALLOW_SIGNUP or an admin.
   * Every user has a personal workspace; team workspaces are shared with roles
     owner / editor / viewer. Only owners manage members and model providers.
+  * With an email server set up: people of the allowed domains register themselves, and a forgotten password
+    is reset, both through a mailed link. Nobody gets an account for an address they can't read.
   * Personal access tokens (smt_...) are for Claude Code, VS Code and the runner;
     only their SHA-256 is stored.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
@@ -30,7 +34,12 @@ from secondme.domain.entities.identity import KIND_PERSONAL, KIND_TEAM
 from secondme.domain.repositories import MembershipRepository, TokenRepository, UserRepository, WorkspaceRepository
 
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Addresses SecondMe mails to: plain ones only (no commas or quotes that a mail header reads as something else)
+MAILABLE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 LEGACY_WORKSPACE_ID = "legacy"
+LINK_MINUTES, INVITE_MINUTES = 60, 3 * 24 * 60
+MAIL_PAUSE_SECONDS = 60  # one mail per address and minute...
+MAILS_PER_10_MINUTES = 60  # ...and this many in total from the public pages
 
 
 class IdentityService:
@@ -51,6 +60,9 @@ class IdentityService:
         self._security = security
         self._allow_signup = allow_signup
         self._on_workspace_created = on_workspace_created
+        self.email = None  # IEmailService (set by the container)
+        self._mails: dict[str, float] = {}  # address -> when it last got a mail from the public pages
+        self._tasks: set = set()
         self.audit = None  # AuditLog (set by the container)
         self.notifier = None  # Notifier (set by the container)
 
@@ -114,10 +126,16 @@ class IdentityService:
         return user
 
     def session_token(self, user: User) -> str:
-        return self._security.jwt_manager().create_access_token(user.id, username=user.email)
+        # "pw" ties the session to the password: a new password signs out every other browser
+        return self._security.jwt_manager().create_access_token(user.id, username=user.email,
+                                                                extra_claims={"pw": self._password_mark(user)})
+
+    def _password_mark(self, user: User) -> str:
+        return self._security.hash_token(user.password_hash)[:16]
 
     async def authenticate(self, credential: str) -> User:
         """A session JWT or a personal access token -> the active user."""
+        session_mark = None
         if credential.startswith(self._security.TOKEN_PREFIX):
             token = await self._tokens.get_by_hash(self._security.hash_token(credential))
             if token is None or token.revoked:
@@ -127,12 +145,15 @@ class IdentityService:
             user_id = token.user_id
         else:
             try:
-                user_id = self._security.jwt_manager().verify_token(credential, expected_type="access")["sub"]
+                claims = self._security.jwt_manager().verify_token(credential, expected_type="access")
+                user_id, session_mark = claims["sub"], claims.get("pw")
             except Exception as exc:
                 raise AuthenticationException("Session expired — sign in again") from exc
         user = await self._users.get_by_id(user_id)
         if user is None or not user.is_active:
             raise AuthenticationException("Account disabled")
+        if session_mark and session_mark != self._password_mark(user):
+            raise AuthenticationException("The password was changed — sign in again")
         return user
 
     async def get_user(self, user_id: str) -> User | None:
@@ -147,6 +168,118 @@ class IdentityService:
         await self._users.update(user)
         await self._audit("password_changed", user.email, workspace_id=await self._personal_workspace_id(user.id))
         await self._notify(user.id, "info", "Your password was changed", "If it wasn't you, contact your admin.", "#/account")
+
+    # -- mailed links: register, invitation, forgotten password ---------------------
+
+    def email_options(self) -> dict:
+        """What the sign-in page offers: {register, reset, domains}."""
+        ready = bool(self.email and self.email.ready)
+        domains = self.email.get()["signup_domains"] if ready else []
+        return {"register": bool(domains), "reset": ready, "domains": domains}
+
+    async def request_signup(self, email: str, name: str = "") -> None:
+        email, options = self._mailable(email), self.email_options()
+        if email.split("@")[1] not in options["domains"]:
+            raise AuthorizationException("You can't register with this address. Allowed: " +
+                                         (", ".join("@" + d for d in options["domains"]) or "nobody, ask an admin"))
+        if not self._may_mail(email):
+            return
+        if await self._users.get_by_email(email):  # same answer on the page; the mail tells the owner of the address
+            self._in_background(self._mail_reset(email))
+            return
+        await self._mail_new_account(email, name, LINK_MINUTES)
+
+    async def forgot_password(self, email: str) -> None:
+        email = self._mailable(email)
+        if self._may_mail(email):
+            self._in_background(self._mail_reset(email))  # not awaited: the time it takes would tell if the account exists
+
+    async def invite(self, email: str, name: str, is_admin: bool) -> None:
+        """An admin adds someone without choosing a password for them."""
+        email = self._mailable(email)
+        if await self._users.get_by_email(email):
+            raise ConflictException("An account with this email already exists")
+        await self._mail_new_account(email, name, INVITE_MINUTES, is_admin)
+        await self._audit("user_invited", email, workspace_id="", is_admin=is_admin)
+
+    async def set_password(self, token: str, password: str) -> User:
+        """The second half of all three: whoever opened the mailed link chooses a password."""
+        try:
+            claims = self._security.link_manager().verify_token(token, expected_type="access")
+        except Exception as exc:
+            raise BusinessException("This link has expired — ask for a new one") from exc
+        if claims["purpose"] == "new":
+            if await self._users.get_by_email(claims["sub"]):
+                raise ConflictException("This link was already used — sign in with your password")
+            user = await self.register(claims["sub"], password, claims["name"], by_admin=True)
+            if claims["is_admin"]:
+                user = await self.set_user_flags(user.id, None, True)
+            return user
+        user = await self._users.get_by_id(claims["sub"])
+        if user is None or not user.is_active or (claims["pw"], claims["email"]) != (self._password_mark(user), user.email):
+            raise BusinessException("This link was already used — ask for a new one")
+        user.password_hash = self._security.password_hasher.hash_password(password)
+        await self._users.update(user)
+        await self._audit("password_reset", user.email, workspace_id=await self._personal_workspace_id(user.id),
+                          actor_id=user.id, actor_email=user.email)
+        await self._notify(user.id, "info", "Your password was reset", "If it wasn't you, contact your admin.", "#/account")
+        return user
+
+    def _mailable(self, email: str) -> str:
+        email = email.strip().lower()
+        if not (self.email and self.email.ready):
+            raise BusinessException("SecondMe can't send emails yet — ask an admin")
+        if not MAILABLE.match(email):
+            raise BusinessException("Enter a valid email address")
+        return email
+
+    def _may_mail(self, email: str) -> bool:
+        now = time.monotonic()
+        self._mails = {address: at for address, at in self._mails.items() if now - at < 600}
+        if len(self._mails) >= MAILS_PER_10_MINUTES:
+            raise BusinessException("Too many requests — try again in a few minutes")
+        if now - self._mails.get(email, float("-inf")) < MAIL_PAUSE_SECONDS:
+            return False
+        self._mails[email] = now
+        return True
+
+    async def _mail_new_account(self, email: str, name: str, minutes: int, is_admin: bool = False) -> None:
+        token = self._security.link_manager(minutes).create_access_token(
+            email, extra_claims={"purpose": "new", "name": name.strip()[:200], "is_admin": is_admin})
+        await self._mail(email, "Welcome to SecondMe",
+                         "Choose a password to open your SecondMe account.\n\n"
+                         f"The link works once, for {minutes // 1440 or 1} {'days' if minutes >= 1440 else 'hour'}. "
+                         "Nothing happens if you ignore this mail.", "Choose a password", token)
+
+    async def _mail_reset(self, email: str) -> None:
+        user = await self._users.get_by_email(email)
+        if user is None or not user.is_active:
+            return
+        token = self._security.link_manager(LINK_MINUTES).create_access_token(
+            user.id, extra_claims={"purpose": "reset", "pw": self._password_mark(user), "email": user.email})
+        await self._mail(email, "Your SecondMe password",
+                         f"Choose a new password for {user.email}.\n\n"
+                         "The link works once, for 1 hour. If you didn't ask for this, ignore this mail: your password stays.",
+                         "Choose a new password", token)
+
+    async def _mail(self, email: str, subject: str, text: str, button: str, token: str) -> None:
+        # The token is behind "#": browsers don't send that part, so it never reaches a server log.
+        try:
+            await self.email.send(email, subject, text, button, f"{self.email.public_url}/#/set-password?token={token}")
+        except ValueError as exc:
+            await self._audit("email_failed", email, "failed", workspace_id="", error=str(exc))
+            raise BusinessException(f"The email could not be sent. {exc}") from exc
+
+    def _in_background(self, coroutine) -> None:
+        async def run():
+            try:
+                await coroutine
+            except BusinessException:
+                pass  # already in the audit log
+
+        task = asyncio.create_task(run())
+        self._tasks.add(task)  # asyncio keeps only a weak reference
+        task.add_done_callback(self._tasks.discard)
 
     # -- scope ------------------------------------------------------------------
 
@@ -286,6 +419,24 @@ class IdentityService:
 
     async def list_users(self) -> list[User]:
         return await self._users.list_all()
+
+    async def rename_user(self, user_id: str, email: str | None, name: str | None) -> User:
+        """Change someone's sign-in email and / or name. Their data and password stay."""
+        user = await self._users.get_by_id(user_id)
+        if user is None:
+            raise NotFoundException("User not found")
+        old_email = user.email
+        if email is not None and (email := email.strip().lower()) != old_email:
+            if not EMAIL.match(email):
+                raise BusinessException("Enter a valid email address")
+            if await self._users.get_by_email(email):
+                raise ConflictException("An account with this email already exists")
+            user.email = email
+        if name is not None and name.strip():
+            user.name = name.strip()
+        saved = await self._users.update(user)
+        await self._audit("user_renamed", saved.email, workspace_id="", old_email=old_email)
+        return saved
 
     async def set_user_flags(self, user_id: str, is_active: bool | None, is_admin: bool | None) -> User:
         user = await self._users.get_by_id(user_id)

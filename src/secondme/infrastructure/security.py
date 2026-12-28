@@ -28,6 +28,12 @@ def jwt_manager() -> JWTManager:
                       access_token_expire_minutes=settings.SESSION_DAYS * 24 * 60)
 
 
+def link_manager(minutes: int = 60) -> JWTManager:
+    """Signs the links in mails. Its own key, so a link can never be used as a session (or the other way round)."""
+    key = hashlib.sha256(f"email-link:{settings.secret_key}".encode()).hexdigest()
+    return JWTManager(key, issuer="secondme-link", access_token_expire_minutes=minutes)
+
+
 password_hasher = PasswordHasher()
 
 

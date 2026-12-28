@@ -101,10 +101,19 @@ Security: session cookie is HttpOnly + SameSite=Strict with a CSRF header check;
 roles are enforced for every command; the URL fetcher refuses internal addresses on a server (SSRF);
 features that would touch the server's own disk are disabled in `DEPLOYMENT=server`.
 
+### Accounts on a shared server
+
+An admin sets the mail server under **Account > Email server (SMTP)** and tests it there. Then the sign-in page offers
+*Create an account* (only for the email domains entered there) and *Forgot your password?*; both mail a link that works
+once, for 1 hour. New users created without a password get an invitation. The links use `PUBLIC_URL`, so set it.
+Exchange servers that only take NTLM work too. Admins change someone's email or name with *Edit* in the user list.
+
 ### Use a central server's data in the desktop app
 
-**Settings > Shared server**: enter the server's address and sign in, with "Use the server's data" checked. The window,
-Claude Code and VS Code then work with the server's data. The tray icon's *Use the shared server* switches back to this
+Build the installers with the repository variable `SHARED_SERVER` (Settings > Secrets and variables > Actions > Variables):
+the app then opens that server on its first start. Sign in once in the window; that also connects Claude Code, VS Code and
+the worker agents on this computer. An app without it: **Settings > Shared server**, enter the server's address and sign
+in, with "Use the server's data" checked. The tray icon's *Use the shared server* switches back to this
 computer's own data; nothing is copied or deleted by switching.
 
 Move the data you have now (accounts, memories, connections, API keys, files, chats) to a new server, before anyone

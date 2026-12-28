@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import os
+import platform
+import queue
 import sys
 import threading
 import time
@@ -168,6 +171,64 @@ def _unreachable_page(url: str) -> str:
 <p style="color:#999">To use this computer's own data: right-click SecondMe's tray icon and switch off "Use the shared server".</p>"""
 
 
+# Runs in the server's page. "" = nothing to do now.
+CONNECT_JS = """(async () => {
+  const [server, token, connected, name] = %s;
+  if (!location.href.startsWith(server + "/")) return "";
+  if (document.querySelector("#auth")) {
+    if (localStorage.getItem("secondme.signed_out")) return "signed out";
+    if (!token) return "";
+    const done = await fetch("/api/v1/auth/session", { method: "POST", headers: { Authorization: "Bearer " + token } });
+    if (done.ok) location.reload();
+    return "tried";
+  }
+  if (connected || !document.querySelector("#me-link .txt")) return "";
+  const made = await fetch("/api/v1/auth/tokens", { method: "POST", body: JSON.stringify({ name }),
+    headers: { "Content-Type": "application/json", "X-Requested-With": "secondme" } });
+  return made.ok ? { token: (await made.json()).data.token } : "failed";
+})()"""
+
+
+def _keep_connected(window, home: Path) -> None:
+    """The shared server's page is open: signing in there once also connects this computer (worker agents, Claude Code,
+    VS Code), and a computer that is connected already doesn't have to sign in again."""
+    from secondme.infrastructure.services.host_runner import save_connection, saved_token, shared_server
+
+    server, token, sign_in, wait = "", "", True, 1.0
+    while True:
+        time.sleep(wait)
+        wait = 2.0
+        try:
+            now = shared_server(home)
+            if not now or not (window.get_current_url() or "").startswith(f"{now}/"):
+                continue
+            if now != server:
+                server, token, sign_in = now, saved_token(home, now), True
+            values = [server, token if sign_in else "", bool(token), f"runner · {platform.node()}"]
+            answer = _ask_page(window, CONNECT_JS % json.dumps(values))
+            if answer == "tried":
+                sign_in = False
+            elif answer == "signed out":
+                token = ""  # whoever signs in next gets connected
+            elif answer == "failed":
+                wait = 60
+            elif isinstance(answer, dict) and answer.get("token"):
+                token = answer["token"]
+                save_connection(home, server, token, use_data=True)
+        except Exception as exc:  # the page is just changing, or the window closes
+            print(f"Not connected yet: {exc}", file=sys.stderr)
+
+
+def _ask_page(window, script: str):
+    """Run *script* (a promise) in the page and wait for its answer."""
+    answers: queue.Queue = queue.Queue()
+    window.evaluate_js(script, answers.put)
+    try:
+        return answers.get(timeout=30)
+    except queue.Empty:
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     from secondme.infrastructure.config.settings import settings
@@ -208,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             # text_select: pywebview disables text selection by default — users must be able to copy answers
             window = webview.create_window("SecondMe", **page, width=1320, height=860, min_size=(820, 560), text_select=True)
             window.events.shown += lambda: _windows_window_icon("SecondMe")
+            threading.Thread(target=_keep_connected, args=(window, settings.home_dir), name="secondme-connect", daemon=True).start()
             # Keep the window's browser cache with the rest of SecondMe's data.
             webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(WINDOW_ICON))
         except Exception as exc:  # no native webview backend on this system
