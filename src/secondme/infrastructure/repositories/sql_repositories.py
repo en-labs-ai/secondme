@@ -214,8 +214,17 @@ class SqlTeamRepository(ScopedRepository, TeamRepository):
         return await self._first_where(func.lower(TeamModel.name) == name.strip().lower())
 
 
+# Activity that holds what a person typed: main chat, VS Code chat, Claude Code prompts.
+PRIVATE_ACTIVITY = ("chat", "code_chat", "prompt")
+
+
 class SqlActivityRepository(ScopedRepository, ActivityRepository):
     model, entity = ActivityModel, ActivityEvent
+
+    def _filter(self, query):
+        """What someone asked in a chat is theirs alone, also in a team workspace."""
+        mine = ActivityModel.created_by.in_([current_scope().user_id, ""])  # "": from before there were accounts
+        return super()._filter(query).where(ActivityModel.kind.not_in(PRIVATE_ACTIVITY) | mine)
 
     async def list_recent(self, limit: int = 50, kind: str | None = None) -> list[ActivityEvent]:
         with self._session_factory() as session:

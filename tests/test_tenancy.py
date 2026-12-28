@@ -51,6 +51,24 @@ def test_team_workspace_roles(client):
     assert client.post(f"{API}/workspaces/current/members", json={"email": BOB["email"]}).status_code == 400
 
 
+def test_chats_in_the_activity_log_are_private(client):
+    bob = _bob(client)
+    team = {"X-Workspace": data(client.post(f"{API}/workspaces", json={"name": "Log Team"}))["id"]}
+    data(client.post(f"{API}/workspaces/current/members", json={"email": BOB["email"], "role": "editor"}, headers=team))
+    data(client.post(f"{API}/brain/chat", json={"message": "my private question"}, headers=team))
+    data(client.post(f"{API}/activity", json={"kind": "prompt", "subject": "my private prompt"}, headers=team))
+    data(client.post(f"{API}/resources/note", json={"title": "For everyone", "text": "team note"}, headers=team))
+
+    def subjects(headers):
+        return {e["subject"] for e in data(client.get(f"{API}/activity", headers=headers))["items"]}
+
+    assert subjects(team) >= {"my private question", "my private prompt", "For everyone"}
+    seen = subjects({**bob, **team})
+    assert "For everyone" in seen and not any("private" in s for s in seen)
+    kinds = dict(data(client.get(f"{API}/activity/dashboard", headers={**bob, **team}))["activity_by_kind"])
+    assert "chat" not in kinds and "prompt" not in kinds
+
+
 def test_access_tokens(client):
     created = data(client.post(f"{API}/auth/tokens", json={"name": "laptop"}))
     pat = {"Authorization": f"Bearer {created['token']}"}
