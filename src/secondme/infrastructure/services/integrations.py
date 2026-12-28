@@ -57,7 +57,7 @@ class IntegrationService:
     # -- status -----------------------------------------------------------------
 
     def status(self) -> dict:
-        claude_cli = shutil.which("claude")
+        claude_cli = _claude_cli()
         config = _read_json(self.claude_config)
         settings = _read_json(self.claude_home / "settings.json")
         vscode = _read_json(self.vscode_mcp_path)
@@ -83,26 +83,24 @@ class IntegrationService:
     # -- Claude Code: MCP ---------------------------------------------------------
 
     def connect_claude_code(self) -> str:
-        claude = shutil.which("claude")
+        claude = _claude_cli()
         if not claude:
             raise RuntimeError("The `claude` command was not found on PATH. Install Claude Code first.")
-        subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME],
-                       capture_output=True, text=True, timeout=60)
-        args = [claude, "mcp", "add", "--scope", "user"]
+        _run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME])
+        args = [claude, "mcp", "add", "--scope", "user", SERVER_NAME]  # the name goes before -e, which takes everything after it
         for key, value in self.mcp_env().items():
             args += ["-e", f"{key}={value}"]
-        args += [SERVER_NAME, "--", *self.mcp_command()]
-        result = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        args += ["--", *self.mcp_command()]
+        result = _run(args)
         if result.returncode != 0:
             raise RuntimeError((result.stderr or result.stdout or "claude mcp add failed").strip()[:500])
         return (result.stdout or "registered").strip()[:500]
 
     def disconnect_claude_code(self) -> str:
-        claude = shutil.which("claude")
+        claude = _claude_cli()
         if not claude:
             raise RuntimeError("The `claude` command was not found on PATH.")
-        result = subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME],
-                                capture_output=True, text=True, timeout=60)
+        result = _run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME])
         return (result.stdout or result.stderr or "removed").strip()[:500]
 
     # -- Claude Code: hooks -------------------------------------------------------
@@ -194,6 +192,17 @@ class IntegrationService:
         return file.as_posix()
 
 
+def _claude_cli() -> str:
+    """The `claude` command; its installer's folder is not always on the PATH of a desktop app."""
+    return shutil.which("claude") or shutil.which("claude", path=str(Path.home() / ".local" / "bin")) or ""
+
+
+def _run(command: list[str]) -> subprocess.CompletedProcess:
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows: no console window flashes up
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                          creationflags=no_window)
+
+
 def _proprietary(meta: dict, folder: Path) -> bool:
     if "proprietary" in meta.get("license", "").lower():
         return True
@@ -217,7 +226,8 @@ def _read_json(path: Path, strict: bool = False) -> dict:
     """Read a JSON config. strict=True (before writing) refuses files it cannot parse,
     e.g. JSON with comments, instead of silently overwriting them."""
     try:
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return json.loads(text) if text.strip() else {}  # VS Code can leave an empty mcp.json
     except (json.JSONDecodeError, OSError) as exc:
         if strict:
             raise RuntimeError(f"Cannot safely edit {path.as_posix()} ({exc}). Add the entry manually.") from exc

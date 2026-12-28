@@ -63,6 +63,16 @@ const WS_KEY = "secondme.workspace";
 const savedWorkspace = () => { try { return localStorage.getItem(WS_KEY) || ""; } catch { return ""; } };
 const saveWorkspace = (id) => { try { id ? localStorage.setItem(WS_KEY, id) : localStorage.removeItem(WS_KEY); } catch { /* ignore */ } };
 
+/** A central server can't reach this computer's Claude Code and VS Code; the desktop app's window can (this_computer.py). */
+const onServer = () => session.status?.deployment === "server";
+const inDesktopApp = () => typeof window.pywebview?.api?.this_computer === "function";
+async function onThisComputer(action, value, request) {
+  if (!onServer()) return request();
+  if (!inDesktopApp()) throw new Error("Open the SecondMe desktop app (1.6.0 or newer) on your computer to do this");
+  return window.pywebview.api.this_computer(action, value ?? null, session.workspace.id);
+}
+window.addEventListener("pywebviewready", () => { if (onServer() && current.route === "integrations") pages.integrations(); });
+
 let visit = 0;  // counts the pages the person opened (see route)
 /** Call SecondMe. A page that is still loading when the person opens another one never hears back,
  *  so it can't draw over the new page; `keep` is for calls that don't belong to a page. */
@@ -1021,7 +1031,7 @@ pages.memory = async (params) => {
     });
   };
   $("#imp").onclick = (e) => busy(e.currentTarget, async () => {
-    const r = await api("/memories/import/claude-code", { method: "POST" });
+    const r = await onThisComputer("import-memories", null, () => api("/memories/import/claude-code", { method: "POST" }));
     toast(`${r.imported} new, ${r.updated} updated · ${r.projects.length} projects`);
     pages.memory(new URLSearchParams());
   });
@@ -1560,7 +1570,8 @@ document.addEventListener("click", (e) => {
   if (!btn) return;
   e.stopPropagation();
   busy(btn, async () => {
-    const r = await api(`/integrations/claude-code/skills/${btn.dataset.export}/export`, { method: "POST" });
+    const r = await onThisComputer("export-skill", btn.dataset.export,
+      () => api(`/integrations/claude-code/skills/${btn.dataset.export}/export`, { method: "POST" }));
     toast(`Exported · ${r.path}`);
   });
 }, true);
@@ -1611,15 +1622,16 @@ pages.builder = async () => {
 // -- integrations
 pages.integrations = async () => {
   const runners = await api("/runners");
-  const s = session.status?.deployment === "server" ? { claude_code: {}, vscode: { snippet: {} }, mcp_env: {}, mcp_command: ["python"], recent_calls: [], server: true }
-    : await api("/integrations");
+  const s = await api("/integrations");
+  const can = !onServer() || inDesktopApp();  // a browser can't change this computer's settings
+  if (onServer() && can) Object.assign(s, await onThisComputer("status"));  // this computer's settings, not the server's
   const cc = s.claude_code, vs = s.vscode;
   const state = (on, yes = "Connected", no = "Not connected") => `<span class="status-line"><span class="dot ${on ? "on" : ""}"></span>${on ? yes : no}</span>`;
   const codebox = (text, wrap = false) => `<div class="codebox${wrap ? " wrap" : ""}"><pre>${esc(text)}</pre><button class="btn icon sm" data-copy="${esc(text)}" title="Copy">${icon("copy")}</button></div>`;
   const mcpCmd = `claude mcp add --scope user secondme ${Object.entries(s.mcp_env).map(([k, v]) => `-e ${k}=${v} `).join("")}-- "${s.mcp_command[0]}" ${s.mcp_command.slice(1).join(" ")}`;
   view.innerHTML = `<div class="page">
     ${head("Integrations", "One MCP server gives Claude Code and VS Code your memory, library, skills and teams.")}
-    <div class="grid g2 even">
+    ${!can ? empty("Open this page in the SecondMe desktop app", "There, one click connects the Claude Code and VS Code on your computer. You need version 1.6.0 or newer.") : `<div class="grid g2 even">
       <section class="card"><div class="card-head"><h2>Claude Code</h2>${state(cc.mcp_registered)}</div>
         <div class="card-body stack">
           <p class="muted">Adds <code>project_context</code>, <code>remember</code>, <code>recall</code>, <code>search_knowledge</code>, <code>run_team</code> and more to every session.</p>
@@ -1646,13 +1658,13 @@ pages.integrations = async () => {
           <div><div class="title small">${esc(c.kind.replace(/_/g, " "))}${c.project ? ` · ${esc(c.project)}` : ""}</div><div class="meta">${esc(c.subject).slice(0, 90)} · ${ago(c.at)}</div></div></div>`).join("")
           || empty("No activity yet", "Connect, then ask Claude “what do you remember about this project?”")}</div>
       </section>
-    </div>
+    </div>`}
       <section class="card section-gap"><div class="card-head"><h2>Runners — your computers</h2><span class="hint">Worker agents write code here, never on the server</span></div>
         <div class="list" id="runner-list">${runners.items.map((r) => `<div class="li" style="grid-template-columns:auto minmax(0,1fr) auto">
           <div class="ico">${icon("terminal", "sm")}</div><div><div class="title">${esc(r.name)} <span class="status-line" style="display:inline-flex"><span class="dot ${runnerOnline(r) ? "on" : ""}"></span>
           <span class="small muted">${runnerOnline(r) ? "online" : `last seen ${ago(r.last_seen_at)}`}</span></span></div><div class="meta">${esc(r.platform)}</div></div>
-          <button class="btn ghost sm danger" data-rm-runner="${r.id}">Remove</button></div>`).join("") || empty("No runners yet", "Run this on each computer that should build code:")}</div>
-        <div class="card-body">${codebox(`secondme-client login --server ${location.origin}\nsecondme-client runner --root C:/code`)}</div></section></div>`;
+          <button class="btn ghost sm danger" data-rm-runner="${r.id}">Remove</button></div>`).join("") || empty("No runners yet", onServer() ? "Install the SecondMe desktop app on a computer and sign in: it appears here." : "Run this on each computer that should build code:")}</div>
+        ${onServer() ? "" : `<div class="card-body">${codebox(`secondme-client login --server ${location.origin}\nsecondme-client runner --root C:/code`)}</div>`}</section></div>`;
   view.onclick = async (e) => {
     const copy = e.target.closest("[data-copy]");
     if (copy) { await navigator.clipboard.writeText(copy.dataset.copy).catch(() => {}); toast("Copied"); return; }
@@ -1663,17 +1675,18 @@ pages.integrations = async () => {
     const enabled = btn.dataset.on === "true";
     if (btn.dataset.connect === "hooks" && enabled && !confirm("Add SecondMe hooks to ~/.claude/settings.json? A backup is kept.")) return;
     await busy(btn, async () => {
-      await api(`/integrations/${btn.dataset.connect}`, { method: "POST", body: { enabled } });
+      await onThisComputer(btn.dataset.connect, enabled, () => api(`/integrations/${btn.dataset.connect}`, { method: "POST", body: { enabled } }));
       toast(enabled ? "Connected — restart Claude Code / reload VS Code" : "Disconnected");
       pages.integrations();
     });
   };
+  if (!can) return;
   $("#imp-skills").onclick = (e) => busy(e.currentTarget, async () => {
-    const r = await api("/integrations/claude-code/skills/import", { method: "POST" });
+    const r = await onThisComputer("import-skills", null, () => api("/integrations/claude-code/skills/import", { method: "POST" }));
     toast(`Skills · ${r.imported} imported, ${r.updated} updated, ${r.skipped} skipped`);
   });
   $("#imp-mem").onclick = (e) => busy(e.currentTarget, async () => {
-    const r = await api("/memories/import/claude-code", { method: "POST" });
+    const r = await onThisComputer("import-memories", null, () => api("/memories/import/claude-code", { method: "POST" }));
     toast(`Memories · ${r.imported} new, ${r.updated} updated`);
   });
 };

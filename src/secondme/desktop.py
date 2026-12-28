@@ -219,6 +219,20 @@ def _keep_connected(window, home: Path) -> None:
             print(f"Not connected yet: {exc}", file=sys.stderr)
 
 
+def _page_functions(window, home: Path):
+    """window.pywebview.api.this_computer(...) for the shared server's Integrations page."""
+    def this_computer(action, value, workspace):
+        from secondme import this_computer as computer
+        from secondme.infrastructure.services.host_runner import shared_server
+
+        server = shared_server(home)
+        if not server or not (window.get_current_url() or "").startswith(f"{server}/"):
+            raise PermissionError("Only for your SecondMe server's page")
+        return computer.run(home, action, value, workspace)
+
+    return this_computer
+
+
 def _ask_page(window, script: str):
     """Run *script* (a promise) in the page and wait for its answer."""
     answers: queue.Queue = queue.Queue()
@@ -269,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             # text_select: pywebview disables text selection by default — users must be able to copy answers
             window = webview.create_window("SecondMe", **page, width=1320, height=860, min_size=(820, 560), text_select=True)
             window.events.shown += lambda: _windows_window_icon("SecondMe")
+            window.expose(_page_functions(window, settings.home_dir))
             threading.Thread(target=_keep_connected, args=(window, settings.home_dir), name="secondme-connect", daemon=True).start()
             # Keep the window's browser cache with the rest of SecondMe's data.
             webview.start(private_mode=False, storage_path=str(settings.home_dir / "webview"), icon=str(WINDOW_ICON))
