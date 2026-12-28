@@ -27,7 +27,7 @@ async def _call(service: str, client: httpx.AsyncClient, method: str, url: str, 
     try:
         response = await client.request(method, url, **kwargs)
     except httpx.HTTPError as exc:
-        raise ConnectorError(service, 0, f"cannot reach {urlparse(url).netloc}: {type(exc).__name__}") from exc
+        raise ConnectorError(service, 0, f"cannot reach {urlparse(url).netloc}: {str(exc) or type(exc).__name__}") from exc
     if response.status_code >= 400:
         try:
             body = response.json()

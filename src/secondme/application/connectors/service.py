@@ -26,7 +26,7 @@ from corewishlib.exceptions import AuthorizationException, BusinessException, No
 from corewishlib.utils import utc_now_naive
 
 from secondme.application.activity.log import ActivityLog
-from secondme.application.common.scope import current_scope
+from secondme.application.common.scope import ROLE_EDITOR, Scope, current_scope, use_scope
 from secondme.application.common.views import to_view
 from secondme.domain.entities import Connection
 from secondme.domain.entities.connection import KINDS, SCOPE_PERSONAL, SCOPE_WORKSPACE
@@ -290,21 +290,9 @@ class ConnectorService:
         pending = json.loads(self._crypto.decrypt(connection.secret_enc, connection.id))
         config = connection.config
         try:
-            if connection.kind == "microsoft":
-                tokens = await self.factory.microsoft_exchange(config["client_id"], pending["client_secret"],
-                                                               config.get("tenant", "common"), code,
-                                                               config["redirect_uri"], pending["verifier"])
-            else:
-                tokens = await self.factory.google_exchange(config["client_id"], pending["client_secret"], code,
-                                                            config["redirect_uri"], pending["verifier"])
-            if not tokens.get("refresh_token"):
-                raise BusinessException(f"{label} returned no refresh token — remove SecondMe's access in your "
-                                        f"{label} account and connect again")
-            connection.secret_enc = self._crypto.encrypt(json.dumps({"client_secret": pending["client_secret"],
-                                                                     "refresh_token": tokens["refresh_token"]}),
-                                                         connection.id)
-            connection.status, connection.status_detail = "active", ""
-            connection.account = (await self.client(connection).whoami())[:300]
+            # The rest acts as the person who started the sign-in (a shared server connects through their computer).
+            with use_scope(Scope(connection.created_by, connection.workspace_id, ROLE_EDITOR)):
+                await self._finish_oauth(connection, label, pending, config, code)
         except Exception as exc:
             connection.status, connection.status_detail = "error", str(exc)[:500]
         connection.last_checked_at = utc_now_naive()
@@ -319,6 +307,23 @@ class ConnectorService:
                                        f"{label} connected: {connection.account}" if ok else f"{label} sign-in failed",
                                        "" if ok else connection.status_detail, "#/connections", connection.workspace_id)
         return connection
+
+    async def _finish_oauth(self, connection: Connection, label: str, pending: dict, config: dict, code: str) -> None:
+        if connection.kind == "microsoft":
+            tokens = await self.factory.microsoft_exchange(config["client_id"], pending["client_secret"],
+                                                           config.get("tenant", "common"), code,
+                                                           config["redirect_uri"], pending["verifier"])
+        else:
+            tokens = await self.factory.google_exchange(config["client_id"], pending["client_secret"], code,
+                                                        config["redirect_uri"], pending["verifier"])
+        if not tokens.get("refresh_token"):
+            raise BusinessException(f"{label} returned no refresh token — remove SecondMe's access in your "
+                                    f"{label} account and connect again")
+        connection.secret_enc = self._crypto.encrypt(json.dumps({"client_secret": pending["client_secret"],
+                                                                 "refresh_token": tokens["refresh_token"]}),
+                                                     connection.id)
+        connection.status, connection.status_detail = "active", ""
+        connection.account = (await self.client(connection).whoami())[:300]
 
     # -- git -------------------------------------------------------------------------------
 

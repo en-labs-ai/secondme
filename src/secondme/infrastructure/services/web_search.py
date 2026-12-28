@@ -1,8 +1,8 @@
-"""Web search backends (per workspace, Settings → Web search).
+"""Web search backends (one for everyone, Settings → Web search; on a shared server see web_on_pc.py).
 
-  duckduckgo  no key; default on a local install (best effort: DuckDuckGo may block automated
+  duckduckgo  no key; the default (best effort: DuckDuckGo may block automated
               queries from some networks — then use one of the others)
-  searxng     self-hosted meta search (recommended for a shared server: queries stay in-house)
+  searxng     self-hosted meta search (queries stay in-house)
   tavily      API key — search API made for agents
   brave       API key — Brave Search API
 """
@@ -15,15 +15,15 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
-from secondme.application.common.interfaces import ISettingsStore, IWebSearch
+from secondme.application.common.interfaces import ISearchSettings, IWebSearch
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; SecondMe/0.1; +https://github.com)"}
 
 
 class WebSearch(IWebSearch):
-    def __init__(self, store: ISettingsStore, default_provider: str, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, store: ISearchSettings, default_provider: str, transport: httpx.AsyncBaseTransport | None = None):
         self._store = store
-        self._default = default_provider  # "duckduckgo" locally, "" (off) on a server
+        self._default = default_provider  # "" = off until configured
         self._transport = transport  # tests inject a mock transport
 
     def _config(self) -> tuple[str, str, str]:
@@ -39,6 +39,15 @@ class WebSearch(IWebSearch):
         return self._config()[0] or "off"
 
     async def search(self, query: str, limit: int = 6) -> list[dict]:
+        try:
+            return await self._search(query, limit)
+        except httpx.HTTPStatusError as exc:
+            hint = " - check the API key in Settings > Web search" if exc.response.status_code in (401, 403, 422) else ""
+            raise RuntimeError(f"{exc.request.url.host} answered {exc.response.status_code}{hint}") from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(str(exc) or type(exc).__name__) from exc
+
+    async def _search(self, query: str, limit: int) -> list[dict]:
         provider, url, key = self._config()
         if not self.available():
             raise RuntimeError("Web search is off — choose a provider in Settings")
@@ -132,6 +141,8 @@ async def _commons_images(client: httpx.AsyncClient, query: str, limit: int) -> 
             "gsrnamespace": 6, "gsrlimit": limit, "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 640})
         r.raise_for_status()
         pages = sorted((r.json().get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+    except httpx.ConnectError as exc:
+        raise RuntimeError(f"No connection to the image search: {str(exc) or type(exc).__name__}") from exc
     except (httpx.HTTPError, ValueError):
         return []
     items = []

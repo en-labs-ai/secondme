@@ -137,7 +137,13 @@ Redis holds only waiting jobs, so there is nothing to move. Back up the Postgres
   vLLM, Ollama). Search ranks by keywords + meaning; pgvector on Postgres, in-process on SQLite.
   "Re-index everything" embeds existing data.
 - **Web search:** the brain can `web_search`, read results and save useful tools. DuckDuckGo (no key; may be
-  blocked on some networks), SearXNG (self-hosted, recommended for servers), Tavily or Brave.
+  blocked on some networks), SearXNG (self-hosted), Tavily or Brave. An admin chooses it once in Settings, for
+  everyone.
+- **A shared server needs no internet access:** web search, GitHub, Azure DevOps, Google, Microsoft and skill discovery
+  go through the computer of the person who asks (the desktop app or `secondme-client runner` must be running there).
+  The server's encrypted connection only passes through it: keys and tokens stay on the server, the computer can't read
+  them, and it connects to a fixed list of services only (`INTERNET_HOSTS`). Web pages are read by the computer itself.
+  Your own HTTP / MCP tools and cloud AI models still connect from the server directly.
 - **Skill discovery:** Skills > Discover searches GitHub (or takes a link). Each candidate gets risk flags
   (prompt-injection phrases, bundled scripts, download-and-run commands, license) and is installed only
   after you approve it. The brain's `find_skills` can propose, never install. `GITHUB_TOKEN` raises limits.

@@ -11,10 +11,6 @@ class SettingsDTO(BaseModel):
     embedding_model: str | None = None
     image_provider_id: str | None = None  # OpenAI-compatible provider that creates pictures
     image_model: str | None = None  # e.g. gpt-image-1, dall-e-3, flux
-    search_provider: str | None = None  # duckduckgo | searxng | tavily | brave | "" (off)
-    search_url: str | None = None  # SearXNG base URL
-    search_api_key: str | None = None  # Tavily / Brave key (stored encrypted)
-    clear_search_api_key: bool = False
     verify_answers: bool | None = None  # double-check answers before showing them (slower, more correct)
     google_api_key: str | None = None  # YouTube search etc. (stored encrypted)
     clear_google_api_key: bool = False

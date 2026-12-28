@@ -145,6 +145,18 @@ class IWebSearch(ABC):
         """[{title, image, thumbnail, source}]: image = the picture's URL, source = the page it is on."""
 
 
+class ISearchSettings(ABC):
+    """The web search (provider and API key) everyone uses, set by an admin."""
+
+    @abstractmethod
+    def get(self) -> dict:
+        """{search_provider, search_url, search_api_key} (the key included - never return this to the UI as-is)."""
+
+    @abstractmethod
+    def save(self, provider: str, url: str, api_key: str) -> None:
+        """Store it (ValueError when something is missing); an empty key keeps the saved one of the same provider."""
+
+
 class ISkillSource(ABC):
     """Finds and downloads skills (SKILL.md) on the web."""
 

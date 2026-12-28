@@ -45,7 +45,7 @@ class HttpWebFetcher(IWebFetcher):
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout, follow_redirects=True, event_hooks=self._hooks,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; SecondMe/0.1; personal knowledge app)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; SecondMe/0.1; +https://github.com)"},
             ) as client:
                 response = await client.get(url)
             response.raise_for_status()
