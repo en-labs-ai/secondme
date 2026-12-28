@@ -34,6 +34,7 @@ from secondme.application.common.interfaces import (
     ILocationService,
     IModelCatalog,
     IModelProvider,
+    ISearchSettings,
     ISettingsStore,
     IWebFetcher,
 )
@@ -47,6 +48,7 @@ from secondme.application.knowledge.service import KnowledgeService
 from secondme.application.memory.service import MemoryService
 from secondme.application.notifications.service import Notifier
 from secondme.application.skill_discovery import SkillDiscovery
+from secondme.application.web.relay import WebRelay
 from secondme.domain.repositories import (
     ActivityRepository,
     AgentRepository,
@@ -99,10 +101,12 @@ from secondme.infrastructure.services.location import LocationService
 from secondme.infrastructure.services.mcp_client import McpClient
 from secondme.infrastructure.services.model_provider import ModelCatalog, ModelProvider
 from secondme.infrastructure.services.sandbox import CodeRunner
+from secondme.infrastructure.services.search_settings import SearchSettings
 from secondme.infrastructure.services.settings_store import DbSettingsStore
 from secondme.infrastructure.services.skill_sources import GitHubSkillSource
 from secondme.infrastructure.services.tls import CertificateInspector
 from secondme.infrastructure.services.web_fetcher import HttpWebFetcher
+from secondme.infrastructure.services.web_on_pc import InternetOverPc, PcWebFetcher
 from secondme.infrastructure.services.web_search import WebSearch
 from secondme.infrastructure.services.workers import WorkerRunner
 
@@ -141,12 +145,18 @@ class ServiceContainer:
         # --- Ports -> adapters ---
         self.settings_store = DbSettingsStore(SessionLocal)  # per workspace, keys encrypted
         self.models = ModelProvider(self.settings_store)
-        self.fetcher = HttpWebFetcher(timeout=settings.FETCH_TIMEOUT_SECONDS, allow_private=settings.allow_private_fetch)
+        self.search_settings = SearchSettings(settings.home_dir, self.settings_store)  # one web search for everyone
+        self.web_relay = WebRelay()
+        # A shared server has no internet: it goes through the computer of the person who asks (None = directly).
+        internet = InternetOverPc(self.web_relay) if settings.is_server else None
+        self.fetcher = PcWebFetcher(self.web_relay) if settings.is_server else HttpWebFetcher(
+            timeout=settings.FETCH_TIMEOUT_SECONDS, allow_private=settings.allow_private_fetch)
+        self.web_search = WebSearch(self.search_settings, default_provider="duckduckgo", transport=internet)
         self.integrations = IntegrationService(settings.home_dir)
         self.background = BackgroundService(settings.PORT, is_server=settings.is_server)
         self.data_importer = DataImporter(settings.home_dir, engine, settings.secret_key)  # desktop data -> new server
         self.location = LocationService(settings.home_dir, is_server=settings.is_server,  # "near me", weather
-                                        refresh_minutes=settings.LOCATION_REFRESH_MINUTES)
+                                        refresh_minutes=settings.LOCATION_REFRESH_MINUTES, transport=internet)
 
         # --- Application services ---
         self.activity = ActivityLog(self.activity_repository)
@@ -171,10 +181,10 @@ class ServiceContainer:
                                             compact_at=settings.CODE_COMPACT_TOKENS, max_steps=settings.CODE_MAX_STEPS,
                                             images=self.images,
                                             chats=FileCodeChatStore(settings.home_dir))  # session history
-        self.web_search = WebSearch(self.settings_store, default_provider="" if settings.is_server else "duckduckgo")
-        self.discovery = SkillDiscovery(GitHubSkillSource(settings.GITHUB_TOKEN, self.fetcher), self.skill_candidates,
+        self.discovery = SkillDiscovery(GitHubSkillSource(settings.GITHUB_TOKEN, self.fetcher, internet), self.skill_candidates,
                                         self.skills, self.activity)
         self.runtime.web = self.web_search
+        self.runtime.internet = internet
         self.runtime.location = self.location
         self.runtime.discovery = self.discovery
         self.jobs = JobService(self.job_repository, self.runners, self.memberships, make_queue(settings.REDIS_URL))
@@ -191,7 +201,7 @@ class ServiceContainer:
         self.jobs.register("skill_eval", self.evals.run_job)
         # connectors: GitHub, Azure DevOps, Google + git (locally or on the user's runner)
         self.connectors = ConnectorService(self.connections, self.activity,
-                                           ConnectorFactory(settings.GIT_ALLOWED_PROTOCOLS), Crypto(),
+                                           ConnectorFactory(settings.GIT_ALLOWED_PROTOCOLS, internet), Crypto(),
                                            is_server=settings.is_server, allowed_hosts=settings.connector_allowed_hosts)
         self.connectors.git_dispatch = make_git_dispatch(self.jobs, self.runners)
         self.runtime.connectors = self.connectors
@@ -304,6 +314,8 @@ class ServiceContainer:
                 MemoryService: self.memory,
                 IntegrationService: self.integrations,
                 ISettingsStore: self.settings_store,
+                ISearchSettings: self.search_settings,
+                WebRelay: self.web_relay,
                 IModelProvider: self.models,
                 IWebFetcher: self.fetcher,
                 ActivityLog: self.activity,

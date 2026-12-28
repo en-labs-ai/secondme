@@ -21,8 +21,7 @@ from secondme.infrastructure.services.tls import TLS_MODES, custom_context, desc
 
 PROVIDER_TYPES = ("anthropic", "openai")
 SCALAR_KEYS = ("default_provider_id", "enrich_provider_id", "ai_max_iterations", "embedding_provider_id",
-               "embedding_model", "image_provider_id", "image_model", "search_provider", "search_url", "audit_retention_days",
-               "verify_answers")
+               "embedding_model", "image_provider_id", "image_model", "audit_retention_days", "verify_answers")
 
 
 class DbSettingsStore(ISettingsStore):
@@ -48,6 +47,7 @@ class DbSettingsStore(ISettingsStore):
             "embedding_model": stored.get("embedding_model") or "",
             "image_provider_id": stored.get("image_provider_id") or "",
             "image_model": stored.get("image_model") or "",
+            # the web search this workspace had before it was set for everyone (see SearchSettings)
             "search_provider": stored.get("search_provider") or "",
             "search_url": stored.get("search_url") or "",
             "audit_retention_days": int(stored.get("audit_retention_days") or 3),
@@ -70,18 +70,12 @@ class DbSettingsStore(ISettingsStore):
                     continue
                 if key.endswith("_provider_id") and value and value not in ids:
                     raise ValueError(f"Unknown provider id: {value}")
-                if key == "search_provider" and value not in ("", "duckduckgo", "searxng", "tavily", "brave"):
-                    raise ValueError("search_provider must be duckduckgo, searxng, tavily or brave")
                 values[key] = max(1, min(int(value), 30)) if key == "ai_max_iterations" else str(value).strip()
             for name, context in (("google_api_key", "gapi:"), ("google_maps_api_key", "gmaps:")):
                 if changes.get(name):
                     values[f"{name}_enc"] = encrypt_secret(changes[name].strip(), context + workspace_id)
                 elif changes.get(f"clear_{name}"):
                     values[f"{name}_enc"] = ""
-            if changes.get("search_api_key"):
-                values["search_api_key_enc"] = encrypt_secret(changes["search_api_key"].strip(), "search:" + workspace_id)
-            elif changes.get("clear_search_api_key"):
-                values["search_api_key_enc"] = ""
             workspace.settings = values  # reassign so the JSON column is marked dirty
             session.commit()
         return self.get()

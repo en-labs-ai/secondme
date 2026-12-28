@@ -74,6 +74,8 @@ class GitHubSkillSource(ISkillSource):
             files = await self._files(client, repo, folder)
             license_name = await self._repo_license(client, repo)
             return _parse(r.text, f"https://github.com/{repo}/blob/HEAD/{path}", files, license_name)
+        except httpx.ConnectError:
+            raise  # no connection at all: say so, instead of "nothing found"
         except httpx.HTTPError as exc:
             logger.info(f"Skipping {repo}/{path}: {exc}")
             return None

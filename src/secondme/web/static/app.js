@@ -1795,7 +1795,7 @@ const PRESETS = {
   lmstudio: { name: "LM Studio (local)", type: "openai", model: "local-model", base_url: "http://localhost:1234/v1" },
 };
 pages.settings = async () => {
-  const s = await api("/settings");
+  const [s, search] = await Promise.all([api("/settings"), session.user.is_admin ? api("/admin/search") : null]);
   const st = (id) => s.status.providers.find((p) => p.id === id) || {};
   const opts = (sel, emptyLabel) => `<option value="">${emptyLabel}</option>` + s.providers.map((p) =>
     `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`).join("");
@@ -1825,12 +1825,15 @@ pages.settings = async () => {
           <label class="chk"><input type="checkbox" name="verify_answers" ${s.verify_answers !== false ? "checked" : ""}>
             Double-check answers before showing them (links, facts vs tool results, whether the task was really done)</label>
           <div class="row end"><button class="btn primary" type="submit">Save defaults</button></div></div></form>
-        <form class="card" id="sf2"><div class="card-head"><h2>Web search, meaning-based search & pictures</h2></div><div class="card-body stack">
-          ${field("Web search", `<select name="search_provider">${[["", "Default (DuckDuckGo locally, off on a server)"], ["duckduckgo", "DuckDuckGo (no key)"],
+        ${search ? `<form class="card" id="search-form"><div class="card-head"><h2>Web search</h2><span class="hint">Administrator · for everyone</span></div><div class="card-body stack">
+          ${field("Search with", `<select name="provider">${[["", "Default (DuckDuckGo)"], ["duckduckgo", "DuckDuckGo (no key)"],
             ["searxng", "SearXNG (self-hosted, private)"], ["tavily", "Tavily (API key)"], ["brave", "Brave Search (API key)"]].map(([v, l]) =>
-            `<option value="${v}" ${s.search_provider === v ? "selected" : ""}>${l}</option>`).join("")}</select>`, "Lets the brain find new tools and save them for you.")}
-          <div class="grid g2">${field("SearXNG URL", `<input name="search_url" value="${esc(s.search_url)}" placeholder="http://searxng:8080">`)}
-            ${field("Search API key", `<input name="search_api_key" type="password" placeholder="${s.search_api_key_set ? "•••• saved" : "Tavily / Brave key"}">`)}</div>
+            `<option value="${v}" ${search.provider === v ? "selected" : ""}>${l}</option>`).join("")}</select>`,
+            onServer() ? "Every user searches with this. The key stays on this server." : "Lets the brain find new tools and save them for you.")}
+          <div class="grid g2">${field("SearXNG URL", `<input name="url" value="${esc(search.url)}" placeholder="http://searxng:8080">`)}
+            ${field("API key", `<input name="api_key" type="password" autocomplete="off" placeholder="${search.has_api_key ? "•••• saved" : "Tavily / Brave key"}">`)}</div>
+          <div class="row end"><button class="btn primary" type="submit">Save</button></div></div></form>` : ""}
+        <form class="card" id="sf2"><div class="card-head"><h2>Meaning-based search & pictures</h2></div><div class="card-body stack">
           ${field("Embedding model", `<div class="grid g2"><select name="embedding_provider_id"><option value="">Off (keyword search)</option>${s.providers.filter((p) => p.type === "openai").map((p) =>
             `<option value="${p.id}" ${p.id === s.embedding_provider_id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
             <div class="row" style="gap:6px;flex-wrap:nowrap"><input name="embedding_model" list="emb-models" value="${esc(s.embedding_model)}" placeholder="text-embedding-3-small · bge-m3 · nomic-embed-text">
@@ -1937,14 +1940,20 @@ pages.settings = async () => {
       toast("Saved"); refreshStatus(); pages.settings();
     });
   };
+  if (search) $("#search-form").onsubmit = (e) => {
+    e.preventDefault();
+    const f = e.target;
+    busy(e.submitter, async () => {
+      await api("/admin/search", { method: "PUT", body: { provider: f.provider.value, url: f.url.value.trim(), api_key: f.api_key.value.trim() } });
+      toast("Saved for everyone"); pages.settings();
+    });
+  };
   $("#sf2").onsubmit = (e) => {
     e.preventDefault();
     const f = e.target;
     busy(e.submitter, async () => {
-      const body = { search_provider: f.search_provider.value, search_url: f.search_url.value.trim(),
-        embedding_provider_id: f.embedding_provider_id.value, embedding_model: f.embedding_model.value.trim(),
+      const body = { embedding_provider_id: f.embedding_provider_id.value, embedding_model: f.embedding_model.value.trim(),
         image_provider_id: f.image_provider_id.value, image_model: f.image_model.value.trim() };
-      if (f.search_api_key.value) body.search_api_key = f.search_api_key.value;
       if (f.google_api_key.value) body.google_api_key = f.google_api_key.value.trim();
       if (f.google_maps_api_key.value) body.google_maps_api_key = f.google_maps_api_key.value.trim();
       await api("/settings", { method: "PUT", body });

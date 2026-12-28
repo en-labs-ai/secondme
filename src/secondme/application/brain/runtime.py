@@ -148,6 +148,7 @@ class BrainRuntime:
         self.workers = workers
         # Set by the container (optional capabilities).
         self.web = None  # IWebSearch
+        self.internet = None  # httpx transport to the internet (set on a shared server)
         self.images = None  # IImageGenerator: create_image
         self.location = None  # ILocationService: where the user is ("near me", weather)
         self.discovery = None  # SkillDiscovery
@@ -366,7 +367,10 @@ class BrainRuntime:
             """
             if runtime.web is None:
                 raise ToolError("Image search is not available")
-            images = await runtime.web.search_images(query, limit)
+            try:
+                images = await runtime.web.search_images(query, limit)
+            except RuntimeError as exc:
+                raise ToolError(str(exc)) from exc
             if not images:
                 raise ToolError(f"No pictures found for: {query}")
             return images
@@ -909,7 +913,7 @@ class BrainRuntime:
 
         async def dead(url: str) -> bool:
             video = _YT_ID.search(url)
-            return not (await youtube_video_exists(video.group(1)) if video else await url_alive(url, self.link_check_hooks))
+            return not (await youtube_video_exists(video.group(1), self.internet) if video else await url_alive(url, self.link_check_hooks))
 
         checks = await asyncio.gather(*(dead(u) for u in urls))
         return [u for u, is_dead in zip(urls, checks, strict=True) if is_dead]

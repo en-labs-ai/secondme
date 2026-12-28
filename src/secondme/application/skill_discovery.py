@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from uuid import uuid4
 
+import httpx
+
 from corewishlib.cqrs import Command, Query
 from corewishlib.exceptions import BusinessException, NotFoundException
 
@@ -76,7 +78,11 @@ class SkillDiscovery:
         return await self._candidates.add(candidate)
 
     async def discover(self, query: str, limit: int = 8) -> list[SkillCandidate]:
-        found = [await self._store(raw) for raw in await self._source.search(query, limit)]
+        try:
+            results = await self._source.search(query, limit)
+        except httpx.ConnectError as exc:
+            raise BusinessException(f"Can't reach GitHub: {exc}") from exc
+        found = [await self._store(raw) for raw in results]
         await self._activity.record("skills_discovered", query, count=len(found))
         return found
 
@@ -85,6 +91,8 @@ class SkillDiscovery:
             raw = await self._source.from_url(url)
         except ValueError as exc:
             raise BusinessException(str(exc)) from exc
+        except httpx.ConnectError as exc:
+            raise BusinessException(f"Can't reach GitHub: {exc}") from exc
         return await self._store(raw)
 
     async def approve(self, candidate_id: str, name: str = "") -> Skill:

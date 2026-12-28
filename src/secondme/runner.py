@@ -7,6 +7,8 @@ It long-polls the server for tasks that YOU started (never anyone else's), works
 folders under the allowed roots (default: your home folder), and sends back the result
 and the list of changed files. The built-in coder's model calls go through the server's
 LLM proxy, so workspace API keys never reach this machine.
+
+The server's internet connections for you (web search, GitHub, Google...) go through it too (see web_on_pc.py).
 """
 
 from __future__ import annotations
@@ -104,10 +106,14 @@ def run_task(api, task: dict, roots: list[Path]) -> dict:
 def run(api, name: str, roots: list[Path], once: bool = False, stop: threading.Event | None = None,
         on_online: Callable[[dict], None] | None = None) -> int:
     """Serve tasks until Ctrl+C, or until *stop* is set (the desktop app's background runner)."""
+    from secondme.infrastructure.services import web_on_pc
+
     runner = api.post("/runners/register", {"name": name, "platform": f"{platform.system()} {platform.release()}"})
     print(f"Runner '{runner['name']}' online. Allowed folders: {', '.join(str(r) for r in roots)}. Ctrl+C to stop.")
     if on_online is not None:
         on_online(runner)
+    if not once:  # beside the tasks: the internet doesn't wait until an agent is finished
+        threading.Thread(target=web_on_pc.serve, args=(api, stop or threading.Event()), name="secondme-web", daemon=True).start()
     while not (stop is not None and stop.is_set()):
         try:
             task = api.get(f"/runners/{runner['id']}/next", wait=20)
