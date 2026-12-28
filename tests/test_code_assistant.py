@@ -5,14 +5,15 @@ import json
 
 import pytest
 
-from corewishlib.ai import ScriptedChatModel, ToolCall
+from corewishlib.ai import ChatResponse, Message, ScriptedChatModel, ToolCall, Usage
 from corewishlib.exceptions import NotFoundException
 
 from conftest import API
 from secondme.application.code.assistant import CodeAssistant
 from secondme.application.code.editor import EditorBridge
-from secondme.application.common import progress
+from secondme.application.common import model_options, progress
 from secondme.application.common.scope import Scope, use_scope
+from secondme.infrastructure.services.model_provider import ModelProvider
 
 OWNER = Scope(user_id="u1", workspace_id="w1", role="owner")
 
@@ -784,3 +785,32 @@ def test_what_it_said_between_the_steps_is_in_the_history():
     items = history_items([Message.user("fix it"), Message.assistant("I look first.", [read]), Message.tool("1", "x"),
                            Message.assistant("Fixed.")])
     assert [i["type"] for i in items] == ["user", "text", "step", "answer"] and items[1]["text"] == "I look first."
+
+
+def test_the_model_thinks_unless_the_person_turned_it_off():
+    efforts = []
+
+    class Model:
+        async def complete(self, messages, tools=(), system=None):
+            efforts.append(model_options.effort())
+            return ChatResponse(Message.assistant("ok"), "end_turn", Usage(0, 0))
+
+    assistant = CodeAssistant(FakeRuntime(), FakeModels(Model()), None, FakeActivity(), EditorBridge())
+    with use_scope(OWNER):
+        for picked in ("", "low", "off"):
+            asyncio.run(assistant.chat("hi", effort=picked))
+
+    assert efforts == ["high", "low", "off"]
+
+
+def test_a_self_hosted_model_only_gets_levels_that_make_it_think():
+    class Store:
+        def get(self):
+            return {"providers": [{"id": "local", "type": "openai", "model": "m", "base_url": "http://localhost:1/v1"},
+                                  {"id": "openai", "type": "openai", "model": "m", "api_key": "k"}]}
+
+    models = ModelProvider(Store())
+
+    assert model_options.closest("medium", models.get_model("local")._efforts) == "high"
+    assert model_options.closest("max", models.get_model("local")._efforts) == "xhigh"
+    assert model_options.closest("medium", models.get_model("openai")._efforts) == "medium"

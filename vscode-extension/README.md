@@ -56,7 +56,7 @@ Right-click a file or selected code for **Add to SecondMe Chat**, or use the lig
   - **Auto**: nothing asks, except [what always asks](#what-always-asks).
   - **Plan mode**: SecondMe only reads, then proposes a plan. Click "Yes, edit automatically" or "Yes, ask before each edit" to carry it out.
 - **Model**: pick one of the models set up in SecondMe, below the input or with `/model`.
-- **Thinking** (the light bulb): how hard the model thinks: default, off, low, medium, high, xhigh or max. On Claude it sets adaptive thinking with that effort (off means low, because current Claude models always think). On OpenAI-compatible models (GPT, Qwen and others) it sets `reasoning_effort`. If the model doesn't have the level you picked, the closest one it has is used; for example, medium on Qwen becomes high. Models without reasoning levels ignore it.
+- **Thinking** (the light bulb): how hard the model thinks: default (high), off, low, medium, high, xhigh or max. On Claude it sets adaptive thinking with that effort (off means low, because current Claude models always think). On OpenAI-compatible models (GPT, Qwen and others) it sets `reasoning_effort`. If the model doesn't have the level you picked, the closest one it has is used; for example, medium on Qwen becomes high. Models without reasoning levels ignore it.
 - **Images**: paste a screenshot, drop it on the panel, or click **+**. Up to 5 per message, 5 MB each. The model must support images.
 - **What it sees**: the open file, or the lines you selected, go with your message. Click the file name below the input to leave them out.
 - **Commands**: type `/`. `/init` writes an `AGENTS.md` for the project, `/review` checks the changes that aren't committed yet, `/test` runs the tests and fixes what fails.

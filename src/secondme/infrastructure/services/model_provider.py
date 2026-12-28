@@ -16,7 +16,11 @@ from corewishlib.ai import ChatModel, Message
 
 from secondme.application.common.interfaces import IModelProvider, ISettingsStore
 from secondme.infrastructure.services.offline_model import OfflineChatModel
-from secondme.infrastructure.services.streaming_models import StreamingAnthropicChatModel, StreamingOpenAIChatModel
+from secondme.infrastructure.services.streaming_models import (
+    SELF_HOSTED_EFFORTS,
+    StreamingAnthropicChatModel,
+    StreamingOpenAIChatModel,
+)
 from secondme.infrastructure.services.tls import is_certificate_error, verify_for
 
 _OFFLINE = OfflineChatModel()
@@ -136,7 +140,10 @@ def _build(provider: dict) -> tuple[ChatModel, str]:
             # Local servers (Ollama, LM Studio, vLLM) accept any key.
             client = openai.AsyncOpenAI(api_key=api_key or ("local" if base_url else None), base_url=base_url,
                                         http_client=openai.DefaultAsyncHttpxClient(verify=verify_for(tls)))
-            return StreamingOpenAIChatModel(model_name, client=client), ""
+            model = StreamingOpenAIChatModel(model_name, client=client)
+            if base_url:
+                model._efforts = SELF_HOSTED_EFFORTS
+            return model, ""
         raise ValueError(f"Unknown provider type {kind!r}")
     except Exception as exc:
         logger.warning(f"Provider '{provider.get('name')}' could not be configured: {exc}")
