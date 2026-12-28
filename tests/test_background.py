@@ -2,6 +2,7 @@
 
 import io
 import json
+import random
 import socket
 import sys
 
@@ -73,10 +74,15 @@ def test_prompt_hook_never_waits_for_the_server(monkeypatch):
 
 
 def _taken(address="127.0.0.1"):
+    """A port in use. Below the ports the system hands out by itself: there other programs could take the next one."""
+    while True:
+        port = random.randint(20000, 30000)
+        if all(background.port_free(p) for p in range(port, port + 5)):
+            break
     sock = socket.socket()
-    sock.bind((address, 0))
+    sock.bind((address, port))
     sock.listen()
-    return sock, sock.getsockname()[1]
+    return sock, port
 
 
 def _forget_app():

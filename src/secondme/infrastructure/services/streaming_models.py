@@ -20,9 +20,13 @@ from corewishlib.ai.types import END_TURN, TOOL_USE, ChatResponse, Message, Tool
 from secondme.application.common import model_options, progress
 from secondme.infrastructure.services.thinking import ThinkSplitter, without_thinking
 
+# Qwen's levels, assumed for a self-hosted model until an error lists its own: vLLM accepts the other ones
+# ("medium", "max") without an error, but then the model doesn't think at all.
+SELF_HOSTED_EFFORTS = ["off", "low", "high", "xhigh"]
+
 
 class StreamingOpenAIChatModel(OpenAIChatModel):
-    _efforts: list[str] | None = None  # the reasoning levels this model has, once an error listed them
+    _efforts: list[str] | None = None  # the reasoning levels this model has (None: not known)
 
     async def complete(self, messages, tools=(), system=None) -> ChatResponse:
         if not progress.is_streaming():

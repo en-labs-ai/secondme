@@ -44,6 +44,7 @@ from secondme.application.memory.use_cases import render_context
 BRAIN_TOOLS = ["search_knowledge", "recall", "remember", "web_search", "read_url"]
 # What the coding chat's parallel sub-agents may use: looking only.
 SUBAGENT_TOOLS = ["search_knowledge", "recall", "web_search", "read_url"]
+DEFAULT_EFFORT = "high"  # nothing picked: think first; local models left to themselves (Qwen) answer much worse
 IMAGE_TOKENS = 1500  # a picture costs about this many tokens of context
 SUMMARY_START = "(Summary of our conversation so far)"
 JOINED_START = "(The user sent this while you were working - take it into account now)"
@@ -62,6 +63,8 @@ logger = logging.getLogger(__name__)
 CODE_PROMPT = """You are SecondMe Code, a coding assistant working inside the user's VS Code on the project "{project}".
 
 How to work:
+- Read a short message together with the conversation before it, and expect typing mistakes. Praise, thanks or a
+  confirmation ("well done, correct") is no task: answer in one short sentence, without tools.
 - Look before you change: list_files, search and read_file. Never guess what a file contains.
 - "@path" in a message names a file of the project: read it first.
 - search takes plain text or a regular expression (regex=true). To look at several files or search for several things,
@@ -159,7 +162,7 @@ class CodeAssistant:
         self._inbox[key] = []
         executions = []
         try:
-            with progress.streaming(True), model_options.reasoning(effort):
+            with progress.streaming(True), model_options.reasoning(effort or DEFAULT_EFFORT):
                 result = await agent.run(messages=history + [user])
                 executions += result.tool_executions
                 while self._inbox.get(key):  # sent just as the work finished: carry on with it

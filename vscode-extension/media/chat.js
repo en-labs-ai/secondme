@@ -22,7 +22,7 @@ const MODES = {
   auto: ["Auto", "No questions, except for secrets and .git"],
 };
 const EFFORTS = {
-  "": ["Default", "The model's own setting"], off: ["Off", "Answer without thinking"], low: ["Low", "Quick"],
+  "": ["Default", "Thinks before it answers"], off: ["Off", "Answer without thinking"], low: ["Low", "Quick"],
   medium: ["Medium", "Balanced"], high: ["High", "Thinks harder"], xhigh: ["XHigh", "Thinks a lot"], max: ["Max", "Deepest, slowest"],
 };
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
