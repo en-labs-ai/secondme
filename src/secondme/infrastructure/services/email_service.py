@@ -14,6 +14,7 @@ import smtplib
 import ssl
 from email.headerregistry import Address
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from html import escape
 from pathlib import Path
 
@@ -95,6 +96,8 @@ class EmailService(IEmailService):
         message["Subject"] = subject
         message["From"] = Address(settings["sender_name"], addr_spec=settings["sender_email"])
         message["To"] = to
+        message["Date"] = formatdate(localtime=True)  # mails without these two easily count as spam
+        message["Message-ID"] = make_msgid(domain=settings["sender_email"].split("@")[1])
         message.set_content(f"{text}\n\n{url}\n" if url else text)
         message.add_alternative(_html(subject, text, button, url), subtype="html")
         saved = json.loads(self._file.read_text(encoding="utf-8"))
