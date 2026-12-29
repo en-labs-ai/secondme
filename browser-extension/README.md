@@ -17,6 +17,7 @@ After changing or updating the files, click the reload arrow on the extension's 
 | | |
 |---|---|
 | **Ask** | Questions about the open page or the text you selected; add other open tabs to compare them. **Area** cuts a part out of the page, a picture, chart or text, to ask about just that. One-click summary, key facts, simple explanation, critical check, next steps. |
+| **Search** | Describe what you mean in your own words: it finds the right name or terms, opens the Google search and offers other searches. Also in the address bar: type `sm`, a space, then the description. |
 | **Design** | Measures the page's colours, fonts, buttons, corners, shadows and spacing, then gives ideas for your own project with CSS. Copy or save the result. |
 | **Save** | Bookmark button, right-click menu or shortcut: page, link or selected text goes to your SecondMe library with a summary and tags. Add a note or your own tags; save all open tabs at once. |
 | **Memory** | Off until you turn it on. Then you can ask "what was that page about…?" or "what did I search last week?". |

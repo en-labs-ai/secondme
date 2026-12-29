@@ -5,6 +5,7 @@ import { brief } from "./lib/design.js";
 import * as history from "./lib/history.js";
 import { esc, md } from "./lib/markdown.js";
 import { cleanUrl, siteOf, urlToRemember } from "./lib/pages.js";
+import { refine, searchAnswer, searchUrl } from "./lib/search.js";
 import * as server from "./lib/server.js";
 import { cancelPick, pickArea, measureTab, readable, readTab, screenshot } from "./lib/tabs.js";
 
@@ -261,7 +262,16 @@ async function context() {
   return { pages, design: withDesign ? design.data : null, image: withDesign ? design.image : "", areas };
 }
 
-async function send(text, shown = "") {
+// Finds the words for what the user described and opens the search: next to the page, or in it when it's a search or empty.
+async function searchFor(text, history, known, signal) {
+  const found = await refine(text, { history, page: known.pages[0], pictures: (known.areas || []).map((a) => a.image), signal });
+  const url = searchUrl(found.query);
+  if (/^(chrome|edge|about):|^https:\/\/www\.google\.[a-z.]+\/(search\b|$)/.test(tab?.url || "")) await chrome.tabs.update(tab.id, { url });
+  else await chrome.tabs.create({ url, windowId, index: tab ? tab.index + 1 : undefined });
+  return { text: searchAnswer(found) };
+}
+
+async function send(text, shown = "", search = false) {
   if (running || !text.trim()) return;
   running = new AbortController();
   $("send").innerHTML = icon("stop");
@@ -278,10 +288,10 @@ async function send(text, shown = "") {
     const known = await context().catch((error) => { toast(error.message); return { pages: [], areas }; });
     turn.about = known.pages.map((p) => (p.selection ? `Selected text on ${p.title}` : p.title)).join(" · ");
     drawChat();
-    status.textContent = "Thinking";
+    status.textContent = search ? "Finding the right words" : "Thinking";
     $("log").append(status);
     $("log").scrollTop = $("log").scrollHeight;
-    const answer = await ask(text, { history: before, context: known, signal: running.signal, onStep: (step) => { status.textContent = step; } });
+    const answer = search ? await searchFor(text, before, known, running.signal) : await ask(text, { history: before, context: known, signal: running.signal, onStep: (step) => { status.textContent = step; } });
     for (const area of known.areas || []) area.asked = true;
     turns.push({ role: "assistant", text: answer.text });
     drawChat();
@@ -332,6 +342,11 @@ $("addArea").addEventListener("click", async () => {
   $("message").focus();
 });
 addEventListener("keydown", (event) => { if (event.key === "Escape" && picking) cancelPick(picking); });
+$("webSearch").addEventListener("click", () => {
+  const text = $("message").value.trim() || (areas.length ? "Find this" : "");
+  if (text) send(text, "", true);
+  else { toast("Describe what you want to find, then click Search"); $("message").focus(); }
+});
 $("newChat").addEventListener("click", () => {
   running?.abort();
   turns = [];
