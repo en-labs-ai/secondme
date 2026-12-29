@@ -185,7 +185,7 @@ class IdentityService:
         if not self._may_mail(email):
             return
         if await self._users.get_by_email(email):  # same answer on the page; the mail tells the owner of the address
-            self._in_background(self._mail_reset(email))
+            await self._mail_reset(email)
             return
         await self._mail_new_account(email, name, LINK_MINUTES)
 
@@ -267,8 +267,10 @@ class IdentityService:
         try:
             await self.email.send(email, subject, text, button, f"{self.email.public_url}/#/set-password?token={token}")
         except ValueError as exc:
+            self._mails.pop(email, None)  # nothing was sent: trying again must not wait
             await self._audit("email_failed", email, "failed", workspace_id="", error=str(exc))
             raise BusinessException(f"The email could not be sent. {exc}") from exc
+        await self._audit("email_sent", email, workspace_id="", subject=subject)  # the mail server accepted it
 
     def _in_background(self, coroutine) -> None:
         async def run():

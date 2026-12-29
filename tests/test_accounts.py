@@ -57,6 +57,21 @@ def test_register_through_a_mailed_link(client, inbox):
     assert _post(client, "set-password", token=token, password="cora-pass-2").status_code == 409
 
 
+def test_a_failed_mail_is_never_reported_as_sent(client, inbox, monkeypatch):
+    data(client.post(f"{API}/admin/users", json={"email": "erin@example.com", "password": "erin-pass-1"}))
+
+    def refuse(*args):
+        raise ValueError("The email server refused it")
+    with monkeypatch.context() as broken:
+        broken.setattr(client.app.state.container.email, "_send", refuse)
+        for email in ("finn@example.com", "finn@example.com", "erin@example.com"):  # again at once; has an account
+            assert _post(client, "request-signup", email=email).status_code == 400
+    data(_post(client, "request-signup", email="finn@example.com"))
+    assert [m[0] for m in inbox] == ["finn@example.com"]
+    log = data(client.get(f"{API}/audit", params={"system": True, "action": "email_"}))["items"]
+    assert [(e["action"], e["target"]) for e in log[:2]] == [("email_sent", "finn@example.com"), ("email_failed", "erin@example.com")]
+
+
 def test_forgotten_password(client, inbox):
     data(client.post(f"{API}/admin/users", json={"email": "dave@example.com", "password": "dave-pass-1"}))
     old = login_headers(client, "dave@example.com", "dave-pass-1")
