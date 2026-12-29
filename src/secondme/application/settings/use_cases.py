@@ -16,11 +16,12 @@ def _public(settings: dict, models: IModelProvider) -> dict:
         key = provider.get("api_key") or ""
         public = {k: v for k, v in provider.items() if k not in ("api_key", "ca_pem")}
         public["api_key_set"] = bool(key)
-        public["api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 else ""
+        public["api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 and provider.get("can_edit", True) else ""
         providers.append(public)
     return {
         "providers": providers,
         "default_provider_id": settings.get("default_provider_id", ""),
+        "default_inherited": settings.get("default_inherited", False),
         "enrich_provider_id": settings.get("enrich_provider_id", ""),
         "ai_max_iterations": settings.get("ai_max_iterations", 8),
         "embedding_provider_id": settings.get("embedding_provider_id", ""),

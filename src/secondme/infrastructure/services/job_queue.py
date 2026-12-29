@@ -37,6 +37,7 @@ class RedisJobQueue(IJobQueue):
         import redis.asyncio as redis
 
         # longer than pop() waits (5 s): redis-py gives up after 5 s by default, just before the empty answer comes
+        # Longer than pop() waits: newer redis clients give up reading after 5 s by default
         self._redis = redis.from_url(url, decode_responses=True, socket_timeout=30)
 
     async def push(self, job_id: str) -> None:

@@ -8,7 +8,7 @@ workspace, not globally.
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -99,6 +99,8 @@ class ProviderModel(TenantMixin, Base):
     # TLS trust: system (OS certificate store) | custom (pinned PEM in ca_pem) | insecure
     tls_mode: Mapped[str] = mapped_column(String(16), default="system", server_default="system")
     ca_pem: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Every workspace may use it (set by an administrator); its key stays on the server
+    shared: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime)
 
 
