@@ -2,6 +2,7 @@
 
 import { forgetOlderThan, remember } from "./lib/history.js";
 import { cleanUrl, isPrivate, searchOf, urlToRemember } from "./lib/pages.js";
+import { refine, searchUrl } from "./lib/search.js";
 import { saveNote, savePage, settings } from "./lib/server.js";
 import { readTab, readable } from "./lib/tabs.js";
 
@@ -59,6 +60,17 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   else if (info.menuItemId === "note") {
     saving(tab.id, async () => ({ resource: await saveNote(tab.title, `${info.selectionText}\n\nFrom: ${cleanUrl(tab.url)}`), created: true }));
   }
+});
+
+// ---- address bar: "sm", space, then describe what you look for ----
+
+chrome.omnibox.setDefaultSuggestion({ description: "Describe it: SecondMe finds the right words and searches Google" });
+chrome.omnibox.onInputEntered.addListener(async (text, where) => {
+  // not signed in, no answer: the words are searched as they are
+  const { query } = await refine(text, { signal: AbortSignal.timeout(20000) }).catch(() => ({ query: text }));
+  const url = searchUrl(query);
+  if (where === "currentTab") chrome.tabs.update({ url });
+  else chrome.tabs.create({ url, active: where === "newForegroundTab" });
 });
 
 // ---- remembering what you search and read (off until you turn it on) ----

@@ -119,6 +119,7 @@ nav button[aria-selected=true] { color: var(--text); border-color: var(--accent)
 
 #composer { margin: 0 10px 10px; padding: 8px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px; }
 #composer:focus-within { border-color: var(--focus); }
+#composer .row { flex-wrap: wrap; gap: 4px 0; }
 #message { display: block; max-height: 180px; padding: 4px 6px 6px; background: none; border: 0; outline: 0; resize: none; }
 #chips { display: flex; flex-wrap: wrap; gap: 4px; }
 #chips:not(:empty) { margin-bottom: 4px; }
@@ -127,7 +128,7 @@ nav button[aria-selected=true] { color: var(--text); border-color: var(--accent)
 .chip button { width: 24px; min-height: 22px; padding: 0; background: none; border: 0; }
 .chip img { width: 26px; height: 18px; margin: 2px 6px 2px -5px; object-fit: cover; border-radius: 4px; }
 .chip svg { width: 12px; height: 12px; }
-.send { width: 32px; min-height: 32px; padding: 0; color: var(--inv-text); background: var(--inv-bg); border-color: var(--inv-bg); border-radius: 9px; }
+.send { margin-left: auto; width: 32px; min-height: 32px; padding: 0; color: var(--inv-text); background: var(--inv-bg); border-color: var(--inv-bg); border-radius: 9px; }
 .send:hover { background: var(--inv-bg); filter: brightness(1.12); }
 
 /* ---- design ---- */

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SecondMe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ask about the open page, get its design ideas, save it, and find again what you searched and read.",
   "minimum_chrome_version": "116",
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
@@ -9,6 +9,7 @@
     "default_title": "SecondMe",
     "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png" }
   },
+  "omnibox": { "keyword": "sm" },
   "side_panel": { "default_path": "panel.html" },
   "background": { "service_worker": "background.js", "type": "module" },
   "permissions": ["sidePanel", "storage", "unlimitedStorage", "scripting", "contextMenus", "favicon"],

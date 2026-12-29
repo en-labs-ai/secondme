@@ -110,12 +110,15 @@ function code(text) {
 }
 
 function webLinks(html) {
-  return html.split(/(!?\[[^\]]*\]\([^()\s]+(?:\([^()\s]*\))?\)|\bhttps?:\/\/[^\s<>]*[^\s<>.,;:!?)'"\]])/).map((part, i) => {
-    if (!(i % 2)) return emphasis(part);
+  const links = []; // kept aside, so **bold** and *italic* also work around a link
+  const text = html.split(/(!?\[[^\]]*\]\([^()\s]+(?:\([^()\s]*\))?\)|\bhttps?:\/\/[^\s<>]*[^\s<>.,;:!?)'"\]*])/).map((part, i) => {
+    if (!(i % 2)) return part;
     const [, label, target] = part.match(/^!?\[([^\]]*)\]\((.+)\)$/) || [null, part, part];
-    if (!/^https?:\/\//i.test(target)) return emphasis(label);
-    return `<a href="${target}" title="${target}" target="_blank" rel="noopener noreferrer">${label === part ? label : emphasis(label || target)}</a>`;
+    if (!/^https?:\/\//i.test(target)) return label;
+    links.push(`<a href="${target}" title="${target}" target="_blank" rel="noopener noreferrer">${label === part ? label : emphasis(label || target)}</a>`);
+    return `\uE000${links.length - 1}\uE001`;
   }).join("");
+  return emphasis(text).replace(/\uE000(\d+)\uE001/g, (mark, n) => links[n] ?? mark);
 }
 
 function emphasis(text) {
