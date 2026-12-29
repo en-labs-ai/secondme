@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>SecondMe</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <svg hidden>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M6.5 4h11v16L12 15.8 6.5 20z"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M6 4h12v16H6zM9 9h6M9 13h6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5L20 20"/></symbol>
+    <symbol id="i-area" viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/></symbol>
+  </svg>
+
+  <section id="signin" class="view" hidden>
+    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 26a26 26 0 1 0 0 48 26 26 0 0 1 0-48z" class="solid"/><circle cx="60" cy="50" r="26" class="ring"/></svg>
+    <h1>Sign in to SecondMe</h1>
+    <p class="muted">The same account as in the desktop app.</p>
+    <form id="signinForm">
+      <label>Address <input name="server" required placeholder="secondme.company.com" autocomplete="url" spellcheck="false"></label>
+      <label>E-mail <input name="email" type="email" required autocomplete="username"></label>
+      <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
+      <p class="problem" role="alert" hidden></p>
+      <button class="primary">Sign in</button>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <header>
+      <img id="pageIcon" alt="" width="16" height="16">
+      <div class="page"><div id="pageTitle"></div><div id="pageInfo" class="muted"></div></div>
+      <button id="save" class="icon" title="Save this page (Alt+Shift+S)" aria-label="Save this page"><svg><use href="#i-save"/></svg></button>
+      <button id="openSettings" class="icon" title="Settings" aria-label="Settings"><svg><use href="#i-gear"/></svg></button>
+    </header>
+    <form id="noteBar" hidden>
+      <input id="noteText" placeholder="Add a note" aria-label="Note">
+      <input id="noteTags" placeholder="tags, with, commas" aria-label="Tags">
+      <button class="primary">Add</button>
+    </form>
+    <nav role="tablist">
+      <button role="tab" data-view="ask" aria-selected="true">Ask</button>
+      <button role="tab" data-view="design">Design</button>
+      <button role="tab" data-view="library">Library</button>
+    </nav>
+
+    <section id="ask" class="view">
+      <div id="log" aria-live="polite">
+        <div id="welcome">
+          <h2>What do you want to know about this page?</h2>
+          <div id="actions"></div>
+          <div id="offer" class="card" hidden>
+            <strong>Remember what you search and read?</strong>
+            <p>Later you can ask “what was that page about…?”. It stays in this browser. Mail, banking, sign-in and other private pages are left out.</p>
+            <div class="row"><button class="primary" id="offerYes">Turn on</button><button id="offerNo">Not now</button></div>
+          </div>
+        </div>
+      </div>
+      <form id="composer">
+        <div id="chips"></div>
+        <textarea id="message" rows="1" placeholder="Ask about this page" aria-label="Your question"></textarea>
+        <div class="row">
+          <button type="button" id="addTab" class="quiet" title="Ask about another open tab too"><svg><use href="#i-plus"/></svg>Tab</button>
+          <button type="button" id="addArea" class="quiet" aria-pressed="false" title="Cut out a part of the page and ask about it"><svg><use href="#i-area"/></svg>Area</button>
+          <button type="button" id="newChat" class="quiet" hidden>New chat</button>
+          <span class="spacer"></span>
+          <button id="send" class="send" aria-label="Send"><svg><use href="#i-send"/></svg></button>
+        </div>
+      </form>
+    </section>
+
+    <section id="design" class="view" hidden>
+      <div id="designView" class="scroll"></div>
+    </section>
+
+    <section id="library" class="view" hidden>
+      <div class="find">
+        <label class="searchbox"><svg><use href="#i-search"/></svg><input id="query" type="search" placeholder="Search" aria-label="Search"></label>
+        <div class="segments" role="tablist">
+          <button role="tab" data-list="saved" aria-selected="true">Saved</button>
+          <button role="tab" data-list="page">Pages read</button>
+          <button role="tab" data-list="search">Searches</button>
+        </div>
+      </div>
+      <div id="list" class="scroll"></div>
+    </section>
+
+    <section id="settings" class="view" hidden><div id="settingsView" class="scroll"></div></section>
+  </div>
+
+  <dialog id="tabPicker"><h2>Add an open tab</h2><div id="tabList"></div></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

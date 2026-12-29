@@ -1,0 +1,54 @@
+# Builds the Chrome / Edge extension as a ready-to-use file: secondme-browser.zip
+# Unzip it and load the folder in chrome://extensions, or upload the zip as it is to the Chrome Web Store.
+#
+# Push a tag (git tag browser-v1.0.0 && git push origin-new browser-v1.0.0): the file appears on
+# the Releases page. The version comes from the tag.
+# Actions > browser-build > Run workflow: only builds it; download it at the bottom of the run's page.
+name: browser-build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["browser-v*"]  # must not start with "v" or "extension-v", those start the other builds
+
+permissions:
+  contents: write  # to create the release
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Test
+        working-directory: browser-extension
+        run: |
+          for file in *.js content/*.js lib/*.js; do node --check "$file"; done
+          npm test
+      - name: Build the extension
+        working-directory: browser-extension
+        # Without a tag the version in manifest.json is used.
+        run: |
+          if [ -n "$TAG" ]; then
+            jq --arg version "${TAG#browser-v}" '.version = $version' manifest.json > new.json
+            mv new.json manifest.json
+          fi
+          zip -r ../secondme-browser.zip manifest.json background.js panel.html panel.css panel.js content icons lib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser
+          path: secondme-browser.zip
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        # Uses the release if you already created it on GitHub, else creates it. Then adds the file.
+        # --latest=false: "Latest" on the Releases page stays with the desktop app.
+        run: |
+          gh release view "$TAG" || gh release create "$TAG" --title "SecondMe Browser ${TAG#browser-v}" --notes "Unzip it, open chrome://extensions, turn on Developer mode, click Load unpacked and choose the folder." --latest=false
+          gh release upload "$TAG" secondme-browser.zip --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
